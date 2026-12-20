@@ -1,0 +1,5 @@
+StartGeneA	EndGeneA	StartGeneB	EndGeneB	Orientation	Score
+A1g01	A1g17	B1g01	B1g17	17	+
+A1g01	A1g17	B2g01	B2g20	18	+
+A10g01	A10g05	B10g01	B10g05	5	+
+A2g01	A2g05	B2g12	B2g18	5	-

@@ -10,6 +10,7 @@
 
 # Temporary local alignment/test scratch outputs
 *.last.filtered
+!tests/fixtures/**/*.last.filtered
 *.prj
 *.des
 *.sds
