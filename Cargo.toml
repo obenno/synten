@@ -1,0 +1,24 @@
+[package]
+name = "synten"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "Native Rust comparative-genomics synteny engine reproducing JCVI's MCscan workflow with upstream LAST"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/obenno/synten"
+readme = "README.md"
+keywords = ["bioinformatics", "genomics", "synteny", "comparative-genomics", "mcscan"]
+categories = ["science::bioinformatics", "command-line-utilities"]
+
+[lib]
+name = "synten"
+path = "src/lib.rs"
+
+[[bin]]
+name = "synten"
+path = "src/main.rs"
+
+[dependencies]
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }

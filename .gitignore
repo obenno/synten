@@ -1,0 +1,19 @@
+/target/
+*.rs.bk
+*.pdb
+.DS_Store
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# Temporary local alignment/test scratch outputs
+*.last.filtered
+*.prj
+*.des
+*.sds
+*.tis
+*.suf
+*.bck
+*.ssp

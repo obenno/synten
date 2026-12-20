@@ -1,0 +1,18 @@
+# DEVELOPMENT.md
+
+## META
+- Status: `A`=Active, `P`=Partial/WIP, `X`=Superseded
+- Area: `INF`=Infra/Repo, `IO`=BED/BlastTab/Anchors, `ALN`=LAST adapter, `FLT`=BlastFilter, `SCN`=Synteny scan, `LFT`=Liftover, `QTA`=Quota BIP, `PRJ`=Projection/RBH, `RPT`=Reporting, `CLI`=CLI/Packaging
+- Kind: `D`=Decision, `I`=Impl, `F`=Fix, `T`=Test/Fixture, `R`=Refactor
+- Entry: `<UTC-ISO8601> <ID>[<Status><Area><Kind>]: D:<decision+why> | C:<invariants> | F:<files> | V:<validation> | L:<limits/next>`
+
+## STATE
+- Version: `synten` `0.1.0` (Rust edition `2024`, MSRV `1.85`, verified on `rustc 1.100.1`, `MIT OR Apache-2.0`)
+- Branches: `main` (release), `dev` (shared integration); remote `origin`=`https://github.com/obenno/synten.git` (unpushed)
+- Oracle pins: JCVI `tanghaibao/jcvi@90e3811`, LAST `mcfrith/last@7485309` (v1655, GPL-3.0+), DIAMOND benchmark-only `59dab9c` (v2.2.9)
+- Implemented: M0 Cargo crate + 9 module stubs (`io,align,filter,scan,liftover,quota,project,report,cli`), minimal `--help`/`--version` CLI, target spec (`TARGET.md`)
+- Active invariants: saved-hit offline mode requires zero LAST binaries; single replayable `BlastTab` parser; `main` receives work via `dev` only
+- Open limits: no golden JCVI fixtures, parser/pipeline code, MILP solver choice, or npm packaging yet
+
+## LOG
+2026-12-20T04:34Z D001[A INF D]: D:Init synten repo (renamed from mcscan to avoid JCVI/MCScanX clashes) w/ main+dev, TARGET.md, 0-dep Cargo skeleton | C:9-mod layout, MIT/Apache-2.0 Rust + external GPL-3+ LAST, feature branches off dev | F:Cargo.toml,src/{lib,main,cli,io,align,filter,scan,liftover,quota,project,report}.rs,TARGET.md,README.md,.gitignore,DEVELOPMENT.md | V:cargo fmt+clippy(-D warnings)+test(2/2) pass | L:unpushed; next M0 golden fixtures + M1 offline slice
