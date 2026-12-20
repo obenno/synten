@@ -3,28 +3,35 @@
 use std::ffi::OsString;
 use std::process::ExitCode;
 
+use clap::{CommandFactory, Parser};
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "synten",
+    version,
+    about = "Native Rust synteny engine (JCVI MCscan parity + upstream LAST)"
+)]
+struct Cli {}
+
 /// Execute the `synten` CLI with the given argv iterator.
 pub fn run<I>(args: I) -> ExitCode
 where
     I: IntoIterator<Item = OsString>,
 {
-    let mut args = args.into_iter();
-    let _program = args.next();
-
-    match args.next().and_then(|s| s.into_string().ok()).as_deref() {
-        Some("--version" | "-V") => {
-            println!("synten {}", env!("CARGO_PKG_VERSION"));
+    match Cli::try_parse_from(args) {
+        Ok(_cli) => {
+            let mut cmd = Cli::command();
+            let _ = cmd.print_help();
+            println!();
             ExitCode::SUCCESS
         }
-        Some("--help" | "-h") | None => {
-            println!("synten {}", env!("CARGO_PKG_VERSION"));
-            println!("Native Rust synteny engine (JCVI MCscan parity + upstream LAST)");
-            println!("Usage: synten [--help | --version]");
-            ExitCode::SUCCESS
-        }
-        Some(other) => {
-            eprintln!("synten: unknown argument or unimplemented subcommand: {other}");
-            ExitCode::from(2)
+        Err(err) => {
+            let _ = err.print();
+            if err.exit_code() == 0 {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(2)
+            }
         }
     }
 }
@@ -36,6 +43,18 @@ mod tests {
     #[test]
     fn version_exits_zero() {
         let code = run([OsString::from("synten"), OsString::from("--version")]);
+        assert_eq!(code, ExitCode::SUCCESS);
+    }
+
+    #[test]
+    fn help_exits_zero() {
+        let code = run([OsString::from("synten"), OsString::from("--help")]);
+        assert_eq!(code, ExitCode::SUCCESS);
+    }
+
+    #[test]
+    fn no_args_exits_zero() {
+        let code = run([OsString::from("synten")]);
         assert_eq!(code, ExitCode::SUCCESS);
     }
 

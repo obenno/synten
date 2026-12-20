@@ -1,0 +1,65 @@
+name: CI
+
+on:
+  push:
+    branches: [dev, main]
+  pull_request:
+    branches: [dev, main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  fmt:
+    name: Format (rustfmt)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - run: cargo fmt --all -- --check
+
+  check:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Linux (stable)
+            os: ubuntu-latest
+            toolchain: stable
+            components: clippy
+            run_clippy: true
+          - name: Linux (MSRV 1.85)
+            os: ubuntu-latest
+            toolchain: "1.85.0"
+            run_clippy: false
+          - name: macOS (stable)
+            os: macos-latest
+            toolchain: stable
+            components: clippy
+            run_clippy: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ matrix.toolchain }}
+          components: ${{ matrix.components }}
+      - uses: Swatinem/rust-cache@v2
+      - name: Check all targets
+        if: ${{ !matrix.run_clippy }}
+        run: cargo check --all-targets
+      - name: Clippy
+        if: ${{ matrix.run_clippy }}
+        run: cargo clippy --all-targets -- -D warnings
+      - name: Test (offline, no LAST required)
+        run: cargo test
