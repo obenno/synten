@@ -3,7 +3,7 @@
 - **Project:** `synten` (Cargo crate, CLI binary, npm package)
 - **Repository:** `https://github.com/obenno/synten.git`
 - **Local path:** `/home/xzx/Development/synten`
-- **Status:** Pre-implementation target specification (no code or benchmarks yet)
+- **Status:** M0 skeleton & design contracts settled (`GLOSSARY.md`, `docs/adr/0001..0003`); ready for golden fixtures and M1 offline slice
 
 ## 1. Objective
 
@@ -46,11 +46,11 @@ CLI / npm launcher -> synten (Rust)
 - `report` — `screen`, `simple`, `depth`, and `summary` outputs.
 - `cli` — Subcommands, flag parsing, exit codes, and diagnostics.
 
-### Streaming & Replay Contract
+### CLI, Streaming & Replay Contract
 
-- Use one `BlastTab` parser for saved files and `lastal` stdout; skip `#` comments and avoid fixed-width ID buffers (JCVI's Cython parser truncates at 127 bytes).
-- Preserve raw IDs, input order, `%id`, E-value, and bit score (keep all 12 columns when emitting `.filtered`).
-- **Replay is mandatory:** C-score requires global per-gene maxima before filtering, and liftover requires raw hits discarded by C-score or tandem collapse. Buffer ordered records or spool them to a replayable file (preserving the self-prefiltered stream for self comparisons), which also supports re-filtering without re-running LAST.
+- **JCVI MCscan CLI mimicry (`docs/adr/0003`):** Expose JCVI's nested core MCscan commands (`catalog ortholog`, `blastfilter`, `synteny <scan|liftover|mcscan|screen|simple|depth|summary>`, `quota`, `cscore`) plus flat top-level aliases (`ortholog`, `scan`, etc.), accepting both snake_case and kebab-case flags. Accept `--no_dotplot` as a silent no-op; keep non-core/viz commands out of scope. Emit JCVI `<A>.<B>.*` filenames (CWD or `--out-dir`), auto-reuse existing `.last`/`.last.zst`/`.last.gz` (`--force-align` to regenerate), and always recompute downstream Rust stages rather than skipping by mtime.
+- **Single streaming `BlastTab` parser:** Share one parser for saved files and `lastal` stdout, transparently decompressing `.zst` and `.gz` inputs by magic bytes across `BlastTab`, BED, and `.anchors`. Skip blank and `#` comment lines, support arbitrary-length IDs (no 127-byte truncation), fail fast on malformed data rows and duplicate BED gene IDs (last-wins only under `--jcvi-compat`), and warn-and-drop unmatched BlastTab IDs.
+- **Replay & compression (`docs/adr/0001`):** Preserve raw IDs, input order, `%id`, E-value, and bit score (all 12 columns for `.filtered`). Spool live `lastal` stdout to disk for bounded-memory multi-pass replay (2-pass C-score and liftover over discarded hits). On self comparisons (auto-detected via canonicalized BED paths or explicit `--self`), apply the self pre-filter inline without writing a duplicate `.last.P98L0.inverse` file unless `--jcvi-compat` is set. Expose `--compress <auto|zst|gz|none>` defaulting to `auto` (fast streaming `zstd` for bulky `.last`/`.last.filtered`; plain text for small `.anchors`/`.simple`/`.blocks`/`.ortholog` and under `--jcvi-compat`).
 
 ## 3. Upstream LAST Integration Contract
 
@@ -66,10 +66,10 @@ lastdb <db-prefix> B.cds
 lastal -u 0 -i1M -f BlastTab -P <threads> <db-prefix> A.cds
 ```
 
-- **Explicit mode:** Require or clearly surface protein vs. nucleotide mode (JCVI defaults to nucleotide).
+- **Explicit mode:** Accept `--dbtype prot|nucl` (alias `--mode protein|cds`); require it explicitly on live LAST runs (exit 2 if omitted, except `--jcvi-compat` which restores JCVI's `nucl` default). Saved-hit runs reusing existing `.last` do not require it.
 - **Discovery:** Support an explicit `--last-dir` flag and `PATH` lookup; saved-hit workflows must run without LAST installed.
-- **Process hygiene:** Capture stderr separately, check both exit statuses, reject partial results, handle paths with spaces, and clean up temporary files. Record LAST version, exact arguments, and input identities.
-- **Index reuse:** Key cached indexes by target content hash, molecule mode, LAST version, and `lastdb` options.
+- **Process hygiene & provenance:** Capture stderr separately, check both exit statuses, fail fast without silent `-P 1` retry (emit child stderr + actionable hint such as lowering `--cpus` on exit 137/OOM), handle paths with spaces, and clean up partial/temporary files. Log LAST version, exact arguments, target hash, and cache hit/miss to stderr by default; write JSON provenance only when `--provenance <path>` is passed.
+- **Index reuse:** Store reusable indexes in a platform cache directory (`--cache-dir` override) keyed by `(target_hash, mode, last_version, lastdb_args)`.
 
 ## 4. JCVI Parity Specification
 
@@ -112,11 +112,12 @@ Pinned reference: `tanghaibao/jcvi@90e3811f7c04293689b52be61be31d379806031e`.
 - **Standalone & npm (`synten`):** Platform bundles shipping `synten`, `lastdb`, and `lastal` via optional platform packages (prefer bundled executables over install-time downloads). Verify Linux and macOS targets; native Windows LAST support remains unverified.
 - **Licensing:** Target dual `MIT OR Apache-2.0` for independently written Rust code. Upstream LAST is `GPL-3.0-or-later`. Any redistributed bundle containing LAST binaries must preserve licenses/notices and provide matching corresponding source, build scripts, and patches; keep the external-LAST install path available.
 
-## 7. Open Decisions to Resolve Before M3/M4
+## 7. Settled Design Decisions (Pre-M1)
 
-1. **Native MILP solver crate** for `quota` (pure-Rust vs. C/C++ static-linked solver like HiGHS, balancing build portability across Linux/macOS targets and solve speed on large plant block graphs).
-2. **JCVI quirk policy:** Decide whether strict parity mode mirrors known JCVI quirks verbatim (e.g., `--full` ignoring `-n` and `--liftover_dist`, `cscore` not forwarding `--no_strip_names`, `simple` header column order) or documents deliberate fixes behind a flag.
-3. **Windows LAST support:** Determine whether Windows ships as external-LAST / WSL-only initially or builds native `lastdb`/`lastal`.
+1. **Native MILP solver strategy (`quota`):** Abstract behind an internal `BipSolver` trait defaulting to a pure-Rust solver (no C++ build toolchain for `cargo install synten`). Benchmark on 50K × 50K plant block graphs in M3; **notify the maintainer before implementing any optional HiGHS Cargo feature**.
+2. **JCVI quirk & determinism policy (`docs/adr/0002`):** Default to clean canonical behavior (honoring `-n` and `--liftover_dist` in `--full`, forwarding `--no_strip_names` to `cscore`, fixed `simple` header, clean exit `0` + empty `.anchors` on 0 anchors, failing fast on duplicate BED IDs, stable score sorting in `blastfilter`, deterministic `(block_index, anchor_index)` equidistant $L_1$ tie-breaking in `liftover`). Gate bug-for-bug JCVI quirks behind `--jcvi-compat`.
+3. **Windows LAST support:** Ship bundled native `lastdb`/`lastal` for Linux and macOS first; support Windows via external LAST or WSL initially.
+4. **Library API & dependencies:** Treat the Rust crate as an internal-first CLI engine (no semver-stable public library commitment yet) with minimal, high-value dependencies (`clap`, `rayon`, compression, pure-Rust solver).
 
 ## 8. Pinned References
 
