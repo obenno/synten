@@ -1,25 +1,39 @@
+mod common;
+
 use std::fs;
-use std::io::Read;
 use std::path::{Path, PathBuf};
 
+use common::{fixtures_dir, read_decoded as read_all_decoded};
 use synten::filter::{
     DEFAULT_SELF_REMOVE, FilterConfig, default_filtered_path, filter_blast_file,
     inverse_output_path, is_self_comparison, normalize_gene_id, self_prefilter_drops_hit,
 };
-use synten::io::{BedIndex, BedParseOptions, CompressMode, open_reader};
+use synten::io::{BedIndex, BedParseOptions, BlastTabLine, CompressMode};
 use tempfile::tempdir;
 
-fn fixtures_dir() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests")
-        .join("fixtures")
-}
-
-fn read_all_decoded(path: &Path) -> String {
-    let mut reader = open_reader(path).unwrap();
-    let mut out = String::new();
-    reader.read_to_string(&mut out).unwrap();
-    out
+fn test_line<'a>(
+    query: &'a str,
+    subject: &'a str,
+    pctid: f64,
+    evalue: f64,
+    score: f64,
+) -> BlastTabLine<'a> {
+    BlastTabLine {
+        query,
+        subject,
+        pctid,
+        hitlen: 200,
+        nmismatch: 0,
+        ngaps: 0,
+        qstart: 1,
+        qstop: 200,
+        sstart: 1,
+        sstop: 200,
+        evalue,
+        score,
+        raw_tail: "",
+        line_number: 1,
+    }
 }
 
 #[test]
@@ -81,61 +95,37 @@ fn self_comparison_detects_explicit_flag_and_canonical_bed_paths() {
 fn self_prefilter_enforces_raw_self_and_strict_pctid_evalue_boundaries() {
     // Identical raw query/subject dropped regardless of pctid/evalue.
     assert!(self_prefilter_drops_hit(
-        "Sg01.1",
-        "Sg01.1",
-        50.0,
-        0.5,
-        300.0,
+        &test_line("Sg01.1", "Sg01.1", 50.0, 0.5, 300.0),
         DEFAULT_SELF_REMOVE
     ));
 
     // Distinct raw isoforms that normalize to same gene are NOT dropped by raw self check.
     assert!(!self_prefilter_drops_hit(
-        "Sg01.1",
-        "Sg01.2",
-        95.0,
-        0.5,
-        300.0,
+        &test_line("Sg01.1", "Sg01.2", 95.0, 0.5, 300.0),
         DEFAULT_SELF_REMOVE
     ));
 
     // Boundary: pctid == 98.0 && evalue == 0.01 -> dropped.
     assert!(self_prefilter_drops_hit(
-        "Sg01",
-        "Sg02",
-        98.0,
-        0.01,
-        400.0,
+        &test_line("Sg01", "Sg02", 98.0, 0.01, 400.0),
         DEFAULT_SELF_REMOVE
     ));
 
     // Boundary: pctid == 97.99 && evalue == 0.01 -> kept.
     assert!(!self_prefilter_drops_hit(
-        "Sg01",
-        "Sg03",
-        97.99,
-        0.01,
-        395.0,
+        &test_line("Sg01", "Sg03", 97.99, 0.01, 395.0),
         DEFAULT_SELF_REMOVE
     ));
 
     // Boundary: pctid == 98.0 && evalue == 0.011 -> kept.
     assert!(!self_prefilter_drops_hit(
-        "Sg01",
-        "Sg04",
-        98.0,
-        0.011,
-        390.0,
+        &test_line("Sg01", "Sg04", 98.0, 0.011, 390.0),
         DEFAULT_SELF_REMOVE
     ));
 
     // High pctid with evalue > 0.01 -> kept.
     assert!(!self_prefilter_drops_hit(
-        "S1g001",
-        "S2g015",
-        99.0,
-        0.05,
-        150.0,
+        &test_line("S1g001", "S2g015", 99.0, 0.05, 150.0),
         DEFAULT_SELF_REMOVE
     ));
 }
@@ -800,4 +790,54 @@ fn custom_self_remove_threshold_applies_inline_and_names_compat_inverse_file() {
             "Sg01\tSg01\t95.00\t150\t7\t0\t1\t150\t1\t150\t0.5\t300\n",
         )
     );
+}
+
+#[test]
+fn cross_species_identical_raw_id_dropped_before_best_score_regardless_of_tandem_nmax() {
+    let dir = tempdir().unwrap();
+    // Two distinct genomes happen to share gene ID "G1".
+    // A raw identical hit (G1 -> G1, score 1000) must be dropped before normalization/Pass 1
+    // best_score calculation, so (G1 -> Bs, score 500) keeps cscore = 500/500 = 1.0 > 0.7
+    // and output is identical for tandem_nmax = 0 and tandem_nmax = 10.
+    let qbed = BedIndex::from_reader(
+        "Chr1\t0\t1000\tG1\nChr2\t2000\t3000\tAq2\n".as_bytes(),
+        "A.bed",
+        BedParseOptions::default(),
+    )
+    .unwrap();
+    let sbed = BedIndex::from_reader(
+        "Chr1\t0\t1000\tG1\nChr1\t2000\t3000\tBs2\n".as_bytes(),
+        "B.bed",
+        BedParseOptions::default(),
+    )
+    .unwrap();
+    let blast = dir.path().join("A.B.last");
+    fs::write(
+        &blast,
+        concat!(
+            "G1\tG1\t99.00\t300\t3\t0\t1\t300\t1\t300\t1e-100\t1000\n",
+            "G1\tBs2\t90.00\t200\t20\t0\t1\t200\t1\t200\t1e-50\t500\n",
+            "Aq2\tBs2\t85.00\t180\t27\t0\t1\t180\t1\t180\t1e-40\t400\n",
+        ),
+    )
+    .unwrap();
+
+    for tandem_nmax in [0, 10] {
+        let cfg = FilterConfig {
+            is_self: false,
+            tandem_nmax,
+            compress: CompressMode::None,
+            ..FilterConfig::default()
+        };
+        let out_path = dir.path().join(format!("A.B.t{tandem_nmax}.filtered"));
+        let out = filter_blast_file(&blast, &qbed, &sbed, &out_path, &cfg).unwrap();
+        assert_eq!(
+            fs::read_to_string(&out.filtered_path).unwrap(),
+            concat!(
+                "G1\tBs2\t90.00\t200\t20\t0\t1\t200\t1\t200\t1e-50\t500\n",
+                "Aq2\tBs2\t85.00\t180\t27\t0\t1\t180\t1\t180\t1e-40\t400\n",
+            ),
+            "unexpected output for tandem_nmax={tandem_nmax}"
+        );
+    }
 }

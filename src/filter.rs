@@ -6,8 +6,8 @@ use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 
 use crate::io::{
-    ArtifactKind, BedIndex, BlastTabReader, CompressMode, CompressionCodec, GeneRank, IoError,
-    create_writer, create_writer_for_mode, read_anchors, strip_compression_ext,
+    ArtifactKind, BedIndex, BlastTabLine, BlastTabReader, CompressMode, CompressionCodec, GeneRank,
+    IoError, create_writer, create_writer_for_mode, read_anchors, strip_compression_ext,
 };
 
 /// Default minimum C-score ratio (`score / max(best_q, best_s) > cscore`).
@@ -105,46 +105,50 @@ pub fn normalize_gene_id(raw: &str, strip_names: bool) -> &str {
     if trimmed.starts_with("ev") {
         return trimmed;
     }
-    if let Some((prefix, suffix)) = trimmed.rsplit_once('.')
-        && suffix.chars().count() == 1
-    {
-        return prefix;
+    if let Some((prefix, suffix)) = trimmed.rsplit_once('.') {
+        if suffix.chars().count() == 1 {
+            return prefix;
+        }
     }
     trimmed
+}
+
+fn paths_match(a: &Path, b: &Path) -> bool {
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => a == b,
+    }
 }
 
 /// Detects whether a comparison is a **Self Comparison** from an explicit `--self` flag or
 /// matching canonicalized BED paths.
 pub fn is_self_comparison(qbed_path: &Path, sbed_path: &Path, explicit_self: bool) -> bool {
-    if explicit_self {
-        return true;
-    }
-    match (
-        std::fs::canonicalize(qbed_path),
-        std::fs::canonicalize(sbed_path),
-    ) {
-        (Ok(q), Ok(s)) => q == s,
-        _ => qbed_path == sbed_path,
-    }
+    explicit_self || paths_match(qbed_path, sbed_path)
 }
 
 /// Returns `true` if a raw hit must be dropped by the inline **Self Comparison** pre-filter
 /// (equivalent to JCVI `blast filter --hitlen=0 --pctid=<self_remove> --inverse --noself`).
 ///
 /// Checked *before* ID normalization:
-/// - Drops identical raw identifiers (`raw_query == raw_subject`).
+/// - Drops identical raw identifiers (`line.query == line.subject`).
 /// - Drops hits with `pctid >= self_remove && evalue <= 0.01 && score >= 0.0`.
 #[inline]
-pub fn self_prefilter_drops_hit(
-    raw_query: &str,
-    raw_subject: &str,
-    pctid: f64,
-    evalue: f64,
-    score: f64,
-    self_remove: f64,
-) -> bool {
-    raw_query == raw_subject
-        || (pctid >= self_remove && evalue <= SELF_PREFILTER_MAX_EVALUE && score >= 0.0)
+pub fn self_prefilter_drops_hit(line: &BlastTabLine<'_>, self_remove: f64) -> bool {
+    line.query == line.subject
+        || (line.pctid >= self_remove
+            && line.evalue <= SELF_PREFILTER_MAX_EVALUE
+            && line.score >= 0.0)
+}
+
+fn rebase_to_out_dir(blast_path: impl AsRef<Path>, out_dir: Option<&Path>) -> PathBuf {
+    let stripped = strip_compression_ext(blast_path);
+    match out_dir {
+        Some(dir) => match stripped.file_name() {
+            Some(name) => dir.join(name),
+            None => stripped,
+        },
+        None => stripped,
+    }
 }
 
 /// Builds the `--jcvi-compat` self pre-filter output path (`<blast>.P{int(self_remove)}L0.inverse`).
@@ -153,14 +157,7 @@ pub fn inverse_output_path(
     out_dir: Option<&Path>,
     self_remove: f64,
 ) -> PathBuf {
-    let stripped = strip_compression_ext(blast_path);
-    let base = match out_dir {
-        Some(dir) => match stripped.file_name() {
-            Some(name) => dir.join(name),
-            None => stripped,
-        },
-        None => stripped,
-    };
+    let base = rebase_to_out_dir(blast_path, out_dir);
     let mut os: OsString = base.into_os_string();
     os.push(format!(".P{}L0.inverse", self_remove as i64));
     PathBuf::from(os)
@@ -168,14 +165,7 @@ pub fn inverse_output_path(
 
 /// Builds the default uncompressed base path (`<blast>.filtered`) for `blastfilter`.
 pub fn default_filtered_path(blast_path: impl AsRef<Path>, out_dir: Option<&Path>) -> PathBuf {
-    let stripped = strip_compression_ext(blast_path);
-    let base = match out_dir {
-        Some(dir) => match stripped.file_name() {
-            Some(name) => dir.join(name),
-            None => stripped,
-        },
-        None => stripped,
-    };
+    let base = rebase_to_out_dir(blast_path, out_dir);
     let mut os: OsString = base.into_os_string();
     os.push(".filtered");
     PathBuf::from(os)
@@ -346,11 +336,68 @@ fn collapse_tandems(
         q_id != s_id
     });
 
+    dedup_best_hsp(candidates);
+
+    (clusters_q, clusters_s)
+}
+
+fn dedup_best_hsp(candidates: &mut Vec<CandidateHit>) {
     candidates.sort_by(|a, b| b.score.total_cmp(&a.score));
     let mut seen_pairs: HashSet<(GeneRank, GeneRank)> = HashSet::with_capacity(candidates.len());
     candidates.retain(|hit| seen_pairs.insert((hit.qi, hit.si)));
+}
 
-    (clusters_q, clusters_s)
+enum PreparedHit<'a> {
+    Accepted {
+        qi: GeneRank,
+        si: GeneRank,
+    },
+    SelfPrefiltered,
+    RawSelfIdentical,
+    MissingBed {
+        missing_q: Option<&'a str>,
+        missing_s: Option<&'a str>,
+    },
+    Excluded,
+}
+
+fn prepare_hit<'a>(
+    line: &BlastTabLine<'a>,
+    qbed: &BedIndex,
+    sbed: &BedIndex,
+    excluded_pairs: &HashSet<(GeneRank, GeneRank)>,
+    config: &FilterConfig,
+) -> PreparedHit<'a> {
+    if config.is_self {
+        if self_prefilter_drops_hit(line, config.self_remove) {
+            return PreparedHit::SelfPrefiltered;
+        }
+    } else if line.query == line.subject {
+        return PreparedHit::RawSelfIdentical;
+    }
+
+    let strip_names = !config.no_strip_names;
+    let norm_q = normalize_gene_id(line.query, strip_names);
+    let norm_s = normalize_gene_id(line.subject, strip_names);
+
+    let q_rank = qbed.rank_of(norm_q);
+    let s_rank = sbed.rank_of(norm_s);
+    let (Some(mut qi), Some(mut si)) = (q_rank, s_rank) else {
+        return PreparedHit::MissingBed {
+            missing_q: q_rank.is_none().then_some(norm_q),
+            missing_s: s_rank.is_none().then_some(norm_s),
+        };
+    };
+
+    if config.is_self && qi > si {
+        std::mem::swap(&mut qi, &mut si);
+    }
+
+    if excluded_pairs.contains(&(qi, si)) {
+        return PreparedHit::Excluded;
+    }
+
+    PreparedHit::Accepted { qi, si }
 }
 
 fn record_missing_example(examples: &mut Vec<String>, gene_id: &str) {
@@ -386,18 +433,9 @@ pub fn filter_blast_file(
     )?;
 
     let mut inverse_writer_state = if config.is_self && config.jcvi_compat {
-        let out_dir = output_base_path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty());
+        let out_dir = output_base_path.parent();
         let inv_path = inverse_output_path(blast_path, out_dir, config.self_remove);
-        let same_as_input = match (
-            std::fs::canonicalize(blast_path),
-            std::fs::canonicalize(&inv_path),
-        ) {
-            (Ok(a), Ok(b)) => a == b,
-            _ => blast_path == inv_path,
-        };
-        if same_as_input {
+        if paths_match(blast_path, &inv_path) {
             None
         } else {
             let writer = create_writer(&inv_path, CompressionCodec::None)?;
@@ -463,7 +501,6 @@ where
     W: Write,
 {
     let sbed = if config.is_self { qbed } else { sbed };
-    let strip_names = !config.no_strip_names;
     let mut stats = FilterStats::default();
     let mut best_q = vec![0.0_f64; qbed.len()];
     let mut best_s = vec![0.0_f64; sbed.len()];
@@ -476,18 +513,8 @@ where
         while let Some(line) = reader.next_line()? {
             stats.raw_hits += 1;
 
-            if config.is_self {
-                if self_prefilter_drops_hit(
-                    line.query,
-                    line.subject,
-                    line.pctid,
-                    line.evalue,
-                    line.score,
-                    config.self_remove,
-                ) {
-                    stats.self_prefiltered_hits += 1;
-                    continue;
-                }
+            let prepared = prepare_hit(&line, qbed, sbed, excluded_pairs, config);
+            if config.is_self && !matches!(prepared, PreparedHit::SelfPrefiltered) {
                 if let Some(mut inv) = inverse_writer.as_deref_mut() {
                     line.write_raw(&mut inv).map_err(|source| IoError::Stream {
                         source_name: source_name.clone(),
@@ -496,38 +523,36 @@ where
                 }
             }
 
-            let norm_q = normalize_gene_id(line.query, strip_names);
-            let norm_s = normalize_gene_id(line.subject, strip_names);
-
-            let q_rank = qbed.rank_of(norm_q);
-            let s_rank = sbed.rank_of(norm_s);
-            let (Some(mut qi), Some(mut si)) = (q_rank, s_rank) else {
-                stats.missing_bed_hits += 1;
-                if q_rank.is_none() {
-                    record_missing_example(&mut stats.missing_id_examples, norm_q);
+            match prepared {
+                PreparedHit::SelfPrefiltered => {
+                    stats.self_prefiltered_hits += 1;
                 }
-                if s_rank.is_none() {
-                    record_missing_example(&mut stats.missing_id_examples, norm_s);
+                PreparedHit::RawSelfIdentical => {}
+                PreparedHit::MissingBed {
+                    missing_q,
+                    missing_s,
+                } => {
+                    stats.missing_bed_hits += 1;
+                    if let Some(q) = missing_q {
+                        record_missing_example(&mut stats.missing_id_examples, q);
+                    }
+                    if let Some(s) = missing_s {
+                        record_missing_example(&mut stats.missing_id_examples, s);
+                    }
                 }
-                continue;
-            };
-
-            if config.is_self && qi > si {
-                std::mem::swap(&mut qi, &mut si);
-            }
-
-            if excluded_pairs.contains(&(qi, si)) {
-                stats.excluded_hits += 1;
-                continue;
-            }
-
-            let q_idx = qi.as_usize();
-            let s_idx = si.as_usize();
-            if line.score > best_q[q_idx] {
-                best_q[q_idx] = line.score;
-            }
-            if line.score > best_s[s_idx] {
-                best_s[s_idx] = line.score;
+                PreparedHit::Excluded => {
+                    stats.excluded_hits += 1;
+                }
+                PreparedHit::Accepted { qi, si } => {
+                    let q_idx = qi.as_usize();
+                    let s_idx = si.as_usize();
+                    if line.score > best_q[q_idx] {
+                        best_q[q_idx] = line.score;
+                    }
+                    if line.score > best_s[s_idx] {
+                        best_s[s_idx] = line.score;
+                    }
+                }
             }
         }
     }
@@ -564,33 +589,11 @@ where
     {
         let mut reader = open_blast()?;
         while let Some(line) = reader.next_line()? {
-            if config.is_self
-                && self_prefilter_drops_hit(
-                    line.query,
-                    line.subject,
-                    line.pctid,
-                    line.evalue,
-                    line.score,
-                    config.self_remove,
-                )
-            {
-                continue;
-            }
-
-            let norm_q = normalize_gene_id(line.query, strip_names);
-            let norm_s = normalize_gene_id(line.subject, strip_names);
-
-            let (Some(mut qi), Some(mut si)) = (qbed.rank_of(norm_q), sbed.rank_of(norm_s)) else {
+            let PreparedHit::Accepted { qi, si } =
+                prepare_hit(&line, qbed, sbed, excluded_pairs, config)
+            else {
                 continue;
             };
-
-            if config.is_self && qi > si {
-                std::mem::swap(&mut qi, &mut si);
-            }
-
-            if excluded_pairs.contains(&(qi, si)) {
-                continue;
-            }
 
             let denom = best_q[qi.as_usize()].max(best_s[si.as_usize()]);
             if denom > 0.0 && (line.score / denom) > config.cscore {
@@ -607,9 +610,7 @@ where
     stats.cscore_passed_hits = candidates.len();
 
     // Best-HSP deduplication: stable sort by score descending, retain first per (qi, si).
-    candidates.sort_by(|a, b| b.score.total_cmp(&a.score));
-    let mut seen_pairs: HashSet<(GeneRank, GeneRank)> = HashSet::with_capacity(candidates.len());
-    candidates.retain(|hit| seen_pairs.insert((hit.qi, hit.si)));
+    dedup_best_hsp(&mut candidates);
     stats.deduped_hits = candidates.len();
 
     // Tandem collapse (skipped when tandem_nmax == 0, matching JCVI).

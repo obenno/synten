@@ -3,15 +3,13 @@
 //! Runs with zero Python or LAST binaries installed so every M0–M3 ticket can
 //! rely on clean, self-contained fixtures.
 
+mod common;
+
 use std::fs;
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
-fn fixtures_dir() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests")
-        .join("fixtures")
-}
+use common::fixtures_dir;
 
 fn read_non_empty(path: &Path) -> String {
     assert!(path.exists(), "missing fixture file: {}", path.display());

@@ -1,38 +1,10 @@
+mod common;
+
 use std::fs;
-use std::io::Read;
-use std::path::{Path, PathBuf};
-use std::process::Command;
 
-use synten::io::{CompressionCodec, detect_compression, open_reader};
+use common::{copy_fixture_files, fixtures_dir, read_decoded, synten_cmd};
+use synten::io::{CompressionCodec, detect_compression};
 use tempfile::TempDir;
-
-fn fixtures_dir() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests")
-        .join("fixtures")
-}
-
-fn synten_cmd(cwd: &Path) -> Command {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_synten"));
-    // Offline guarantee: zero external binaries (no LAST, no Python) on PATH.
-    cmd.env("PATH", "").current_dir(cwd);
-    cmd
-}
-
-fn copy_fixture_files(rel_dir: &str, files: &[&str], dst: &Path) {
-    let src_dir = fixtures_dir().join(rel_dir);
-    for file in files {
-        fs::copy(src_dir.join(file), dst.join(file))
-            .unwrap_or_else(|e| panic!("copy {rel_dir}/{file} failed: {e}"));
-    }
-}
-
-fn read_decoded(path: &Path) -> String {
-    let mut reader = open_reader(path).unwrap_or_else(|e| panic!("open {}: {e}", path.display()));
-    let mut out = String::new();
-    reader.read_to_string(&mut out).expect("decode text");
-    out
-}
 
 #[test]
 fn blastfilter_cross_small_canonical_zstd_and_jcvi_compat_match_golden() {
@@ -1156,4 +1128,52 @@ fn ortholog_handles_zero_anchors_repeated_hsps_and_snake_case_global_aliases() {
         .output()
         .expect("run ortholog zero_anchors ignored");
     assert!(out_ign.status.success());
+}
+
+#[test]
+fn ortholog_self_jcvi_compat_default_cwd_writes_inverse_to_cwd_not_input_subdir() {
+    let dir = TempDir::new().expect("tempdir");
+    let inputs_dir = dir.path().join("inputs");
+    fs::create_dir(&inputs_dir).expect("create inputs subdir");
+    copy_fixture_files("self_small", &["S.bed", "S.S.last"], &inputs_dir);
+
+    let out = synten_cmd(dir.path())
+        .args(["ortholog", "inputs/S", "inputs/S", "--jcvi-compat"])
+        .output()
+        .expect("run ortholog self jcvi-compat with subdir inputs");
+    assert!(
+        out.status.success(),
+        "ortholog self jcvi-compat failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let cwd_inverse = dir.path().join("S.S.last.P98L0.inverse");
+    let input_inverse = inputs_dir.join("S.S.last.P98L0.inverse");
+    assert!(
+        cwd_inverse.is_file(),
+        "expected S.S.last.P98L0.inverse in CWD alongside .filtered"
+    );
+    assert!(
+        !input_inverse.exists(),
+        "S.S.last.P98L0.inverse must not be written into input subdirectory"
+    );
+
+    let golden = fixtures_dir().join("self_small");
+    assert_eq!(
+        fs::read_to_string(&cwd_inverse).expect("read cwd inverse"),
+        fs::read_to_string(golden.join("S.S.last.P98L0.inverse")).expect("read golden inverse")
+    );
+    assert_eq!(
+        fs::read_to_string(dir.path().join("S.S.last.filtered")).expect("read cwd filtered"),
+        fs::read_to_string(golden.join("S.S.last.P98L0.inverse.filtered"))
+            .expect("read golden filtered")
+    );
+    assert_eq!(
+        fs::read_to_string(dir.path().join("S.S.anchors")).expect("read cwd anchors"),
+        fs::read_to_string(golden.join("S.S.anchors")).expect("read golden anchors")
+    );
+    assert_eq!(
+        fs::read_to_string(dir.path().join("S.S.lifted.anchors")).expect("read cwd lifted"),
+        fs::read_to_string(golden.join("S.S.lifted.anchors")).expect("read golden lifted")
+    );
 }

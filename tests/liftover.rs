@@ -1,36 +1,11 @@
-use std::fs;
-use std::io::Cursor;
-use std::path::PathBuf;
+mod common;
 
-use synten::io::{Anchor, AnchorScore, BedIndex, BedParseOptions, BlastTabReader, SyntenyBlock};
+use std::fs;
+
+use common::{bed_from_lines, blast_reader_detailed as blast_reader, fixture_dir};
+use synten::io::{Anchor, AnchorScore, BedIndex, BedParseOptions, SyntenyBlock};
 use synten::liftover::{FULL_DEFAULT_DIST, LiftoverConfig, liftover_reader, liftover_to_file};
 use tempfile::tempdir;
-
-fn bed_from_lines(lines: &[&str]) -> BedIndex {
-    let text = lines.join("\n") + "\n";
-    BedIndex::from_reader(
-        Cursor::new(text.into_bytes()),
-        "test.bed",
-        BedParseOptions::default(),
-    )
-    .expect("valid test BED")
-}
-
-fn blast_reader(rows: &[(&str, &str, f64, f64, f64)]) -> BlastTabReader<Cursor<Vec<u8>>> {
-    let mut text = String::new();
-    for (q, s, pctid, evalue, score) in rows {
-        text.push_str(&format!(
-            "{q}\t{s}\t{pctid:.2}\t200\t10\t0\t1\t200\t1\t200\t{evalue:e}\t{score}\n"
-        ));
-    }
-    BlastTabReader::new(Cursor::new(text.into_bytes()), "test.last")
-}
-
-fn fixture_dir(rel: &str) -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures")
-        .join(rel)
-}
 
 fn assert_golden_liftover_parity(
     rel_dir: &str,
@@ -128,7 +103,7 @@ fn rescues_hits_within_strict_l1_dist_and_skips_zero_and_boundary() {
             ("Aq02", "Bs04", AnchorScore::lifted(220)),
         ]
     );
-    assert_eq!(res.stats.rescued_anchor_count, 2);
+    assert_eq!(res.stats.lifted_anchor_count, 2);
 }
 
 #[test]
@@ -456,7 +431,7 @@ fn ignores_non_anchor_chr_pairs_unmatched_ids_empty_anchors_and_zero_dist() {
         res_zero.blocks[0].anchors[0].score,
         AnchorScore::scanned(500)
     );
-    assert_eq!(res_zero.stats.rescued_anchor_count, 0);
+    assert_eq!(res_zero.stats.lifted_anchor_count, 0);
 }
 
 #[test]

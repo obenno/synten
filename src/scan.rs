@@ -8,7 +8,7 @@ use rayon::prelude::*;
 use thiserror::Error;
 
 use crate::io::{
-    Anchor, AnchorScore, BedIndex, BlastTabReader, GeneRank, IoError, SyntenyBlock,
+    Anchor, AnchorScore, BedIndex, BlastTabReader, Gene, GeneRank, IoError, SyntenyBlock,
     write_anchors_to_path,
 };
 
@@ -85,9 +85,65 @@ pub struct ScanResult {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ScanPoint {
-    qi: u32,
-    si: u32,
+    qi: GeneRank,
+    si: GeneRank,
     score: i64,
+}
+
+pub(crate) enum SelfFilterOutcome<'a> {
+    Keep {
+        qi: GeneRank,
+        si: GeneRank,
+        qseqid: &'a str,
+        sseqid: &'a str,
+    },
+    SameGene,
+    NearDiag,
+}
+
+pub(crate) fn fold_and_filter_self<'a>(
+    qgene: &'a Gene,
+    sgene: &'a Gene,
+    is_self: bool,
+) -> SelfFilterOutcome<'a> {
+    let mut qi = qgene.rank;
+    let mut si = sgene.rank;
+    let mut qseqid = qgene.seqid.as_str();
+    let mut sseqid = sgene.seqid.as_str();
+
+    if is_self {
+        if qi == si {
+            return SelfFilterOutcome::SameGene;
+        }
+        if qi > si {
+            std::mem::swap(&mut qi, &mut si);
+            std::mem::swap(&mut qseqid, &mut sseqid);
+        }
+        if qseqid == sseqid && si.as_u32() - qi.as_u32() < SELF_SAME_CHR_MIN_DIAG_DIST {
+            return SelfFilterOutcome::NearDiag;
+        }
+    }
+
+    SelfFilterOutcome::Keep {
+        qi,
+        si,
+        qseqid,
+        sseqid,
+    }
+}
+
+pub(crate) fn warn_unmatched_bed_hits(stage: &str, dropped: usize, examples: &[(String, String)]) {
+    if dropped == 0 {
+        return;
+    }
+    let formatted: Vec<String> = examples
+        .iter()
+        .map(|(q, s)| format!("({q}, {s})"))
+        .collect();
+    eprintln!(
+        "warning: {stage} dropped {dropped} hit(s) with IDs absent from BED (examples: {})",
+        formatted.join(", ")
+    );
 }
 
 /// Runs 2D single-linkage synteny clustering over a streaming `.filtered` `BlastTab` reader.
@@ -129,19 +185,11 @@ pub fn scan_to_file(
 }
 
 fn finalize_scan(result: ScanResult, config: &ScanConfig) -> Result<ScanResult, ScanError> {
-    if result.stats.unmatched_hits_dropped > 0 {
-        let examples: Vec<String> = result
-            .stats
-            .unmatched_examples
-            .iter()
-            .map(|(q, s)| format!("({q}, {s})"))
-            .collect();
-        eprintln!(
-            "warning: scan dropped {} hit(s) with IDs absent from BED (examples: {})",
-            result.stats.unmatched_hits_dropped,
-            examples.join(", ")
-        );
-    }
+    warn_unmatched_bed_hits(
+        "scan",
+        result.stats.unmatched_hits_dropped,
+        &result.stats.unmatched_examples,
+    );
 
     if result.blocks.is_empty() {
         if config.jcvi_compat && !config.ignore_zero_anchor {
@@ -160,7 +208,7 @@ fn scan_reader_core<R: BufRead>(
     config: &ScanConfig,
 ) -> Result<ScanResult, ScanError> {
     let mut stats = ScanStats::default();
-    let mut seen_pairs: HashSet<(u32, u32)> = HashSet::new();
+    let mut seen_pairs: HashSet<(GeneRank, GeneRank)> = HashSet::new();
     let mut by_chr_pair: BTreeMap<(String, String), Vec<ScanPoint>> = BTreeMap::new();
 
     while let Some(line) = reader.next_line()? {
@@ -176,25 +224,22 @@ fn scan_reader_core<R: BufRead>(
             continue;
         };
 
-        let mut qi = qgene.rank.as_u32();
-        let mut si = sgene.rank.as_u32();
-        let mut qseqid = qgene.seqid.as_str();
-        let mut sseqid = sgene.seqid.as_str();
-
-        if config.is_self {
-            if qi == si {
+        let (qi, si, qseqid, sseqid) = match fold_and_filter_self(qgene, sgene, config.is_self) {
+            SelfFilterOutcome::Keep {
+                qi,
+                si,
+                qseqid,
+                sseqid,
+            } => (qi, si, qseqid, sseqid),
+            SelfFilterOutcome::SameGene => {
                 stats.self_same_gene_dropped += 1;
                 continue;
             }
-            if qi > si {
-                std::mem::swap(&mut qi, &mut si);
-                std::mem::swap(&mut qseqid, &mut sseqid);
-            }
-            if qseqid == sseqid && si - qi < SELF_SAME_CHR_MIN_DIAG_DIST {
+            SelfFilterOutcome::NearDiag => {
                 stats.self_near_diag_dropped += 1;
                 continue;
             }
-        }
+        };
 
         if !seen_pairs.insert((qi, si)) {
             stats.duplicate_pairs_dropped += 1;
@@ -212,27 +257,27 @@ fn scan_reader_core<R: BufRead>(
             });
     }
 
-    // Preserve exact lexicographical `(qseqid, sseqid)` order while clustering
+    // Preserve exact lexicographical `(qseqid, sseqid)` order while scanning
     // independent chromosome pairs in parallel via Rayon's indexed collect.
     let ordered_pairs: Vec<Vec<ScanPoint>> = by_chr_pair.into_values().collect();
-    let clustered_by_pair: Vec<Vec<Vec<ScanPoint>>> = ordered_pairs
+    let blocks_by_pair: Vec<Vec<Vec<ScanPoint>>> = ordered_pairs
         .into_par_iter()
-        .map(|points| cluster_chr_pair(points, config))
+        .map(|points| scan_chr_pair(points, config))
         .collect();
 
     let mut blocks = Vec::new();
-    for pair_clusters in clustered_by_pair {
-        for cluster in pair_clusters {
-            let anchors = cluster
+    for pair_blocks in blocks_by_pair {
+        for block_points in pair_blocks {
+            let anchors = block_points
                 .into_iter()
                 .map(|pt| Anchor {
                     query: qbed
-                        .by_rank(GeneRank(pt.qi))
+                        .by_rank(pt.qi)
                         .expect("validated query rank")
                         .gene_id
                         .clone(),
                     subject: sbed
-                        .by_rank(GeneRank(pt.si))
+                        .by_rank(pt.si)
                         .expect("validated subject rank")
                         .gene_id
                         .clone(),
@@ -302,7 +347,7 @@ impl GrouperUf {
     }
 }
 
-fn cluster_chr_pair(mut points: Vec<ScanPoint>, config: &ScanConfig) -> Vec<Vec<ScanPoint>> {
+fn scan_chr_pair(mut points: Vec<ScanPoint>, config: &ScanConfig) -> Vec<Vec<ScanPoint>> {
     points.sort_unstable_by_key(|p| (p.qi, p.si, p.score));
     let len = points.len();
     let mut uf = GrouperUf::new(len);
@@ -317,7 +362,7 @@ fn cluster_chr_pair(mut points: Vec<ScanPoint>, config: &ScanConfig) -> Vec<Vec<
         }
         for j in (0..i).rev() {
             let p2 = points[j];
-            let del_x = p1.qi - p2.qi;
+            let del_x = p1.qi.as_u32() - p2.qi.as_u32();
             if del_x > config.dist {
                 break;
             }
@@ -368,7 +413,7 @@ fn component_min_unique_genes(points: &[ScanPoint]) -> usize {
         }
     }
 
-    let mut s_ranks: Vec<u32> = points.iter().map(|pt| pt.si).collect();
+    let mut s_ranks: Vec<GeneRank> = points.iter().map(|pt| pt.si).collect();
     s_ranks.sort_unstable();
     s_ranks.dedup();
     let unique_s = s_ranks.len();

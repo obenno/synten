@@ -440,6 +440,21 @@ impl GeneRank {
     pub const fn as_usize(self) -> usize {
         self.0 as usize
     }
+
+    #[inline]
+    pub const fn abs_diff(self, other: Self) -> u32 {
+        self.0.abs_diff(other.0)
+    }
+
+    #[inline]
+    pub const fn saturating_sub(self, delta: u32) -> Self {
+        Self(self.0.saturating_sub(delta))
+    }
+
+    #[inline]
+    pub const fn saturating_add(self, delta: u32) -> Self {
+        Self(self.0.saturating_add(delta))
+    }
 }
 
 /// An annotated genomic locus on a chromosome or scaffold.
@@ -682,6 +697,16 @@ pub struct RawHit {
     pub line_number: usize,
 }
 
+#[inline]
+fn write_blasttab_row<W: Write>(
+    writer: &mut W,
+    query: &str,
+    subject: &str,
+    raw_tail: &str,
+) -> io::Result<()> {
+    writeln!(writer, "{query}\t{subject}\t{raw_tail}")
+}
+
 impl RawHit {
     /// Truncates the bit score toward zero as an integer, matching JCVI's `int(score)`.
     #[inline]
@@ -697,7 +722,7 @@ impl RawHit {
         query: &str,
         subject: &str,
     ) -> io::Result<()> {
-        writeln!(writer, "{query}\t{subject}\t{}", self.raw_tail)
+        write_blasttab_row(writer, query, subject, &self.raw_tail)
     }
 
     /// Writes this hit as a 12-column `BlastTab` line with its original query and subject IDs.
@@ -763,7 +788,7 @@ impl BlastTabLine<'_> {
         query: &str,
         subject: &str,
     ) -> io::Result<()> {
-        writeln!(writer, "{query}\t{subject}\t{}", self.raw_tail)
+        write_blasttab_row(writer, query, subject, self.raw_tail)
     }
 
     /// Writes this hit as a 12-column `BlastTab` line with its original query and subject IDs.

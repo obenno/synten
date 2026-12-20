@@ -5,14 +5,13 @@ use std::io::BufRead;
 use std::path::Path;
 
 use rayon::prelude::*;
-use thiserror::Error;
 
 use crate::filter::{DEFAULT_SELF_REMOVE, normalize_gene_id, self_prefilter_drops_hit};
 use crate::io::{
     Anchor, AnchorScore, BedIndex, BlastTabReader, GeneRank, IoError, SyntenyBlock, read_anchors,
     write_anchors_to_path,
 };
-use crate::scan::SELF_SAME_CHR_MIN_DIAG_DIST;
+use crate::scan::{SelfFilterOutcome, fold_and_filter_self, warn_unmatched_bed_hits};
 
 /// Default strict Manhattan ($L_1$) distance cutoff (`0 < d_L1 < dist`) for standalone / `scan` liftover.
 pub const DEFAULT_DIST: u32 = 10;
@@ -43,13 +42,6 @@ impl Default for LiftoverConfig {
     }
 }
 
-/// Errors returned by `synteny liftover`.
-#[derive(Debug, Error)]
-pub enum LiftoverError {
-    #[error(transparent)]
-    Io(#[from] IoError),
-}
-
 /// Summary counters collected during `synteny liftover`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LiftoverStats {
@@ -65,7 +57,7 @@ pub struct LiftoverStats {
     pub candidate_hits: usize,
     pub input_block_count: usize,
     pub input_anchor_count: usize,
-    pub rescued_anchor_count: usize,
+    pub lifted_anchor_count: usize,
     pub existing_anchors_dropped: usize,
     pub scores_updated: usize,
     pub empty_blocks_dropped: usize,
@@ -82,29 +74,29 @@ pub struct LiftoverResult {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct IndexedAnchor {
-    qi: u32,
-    si: u32,
+    qi: GeneRank,
+    si: GeneRank,
     block_index: usize,
     anchor_index: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct CandidateHit {
-    qi: u32,
-    si: u32,
+    qi: GeneRank,
+    si: GeneRank,
     score: i64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum QueryOutcome {
     Existing {
-        qi: u32,
-        si: u32,
+        qi: GeneRank,
+        si: GeneRank,
         score: i64,
     },
-    Rescued {
-        qi: u32,
-        si: u32,
+    Lifted {
+        qi: GeneRank,
+        si: GeneRank,
         score: i64,
         block_index: usize,
     },
@@ -118,7 +110,7 @@ pub fn liftover_reader<R: BufRead>(
     qbed: &BedIndex,
     sbed: &BedIndex,
     config: &LiftoverConfig,
-) -> Result<LiftoverResult, LiftoverError> {
+) -> Result<LiftoverResult, IoError> {
     let mut stats = LiftoverStats {
         input_block_count: anchors.len(),
         input_anchor_count: anchors.iter().map(SyntenyBlock::len).sum(),
@@ -137,8 +129,8 @@ pub fn liftover_reader<R: BufRead>(
                 .entry((qgene.seqid.as_str(), sgene.seqid.as_str()))
                 .or_default()
                 .push(IndexedAnchor {
-                    qi: qgene.rank.as_u32(),
-                    si: sgene.rank.as_u32(),
+                    qi: qgene.rank,
+                    si: sgene.rank,
                     block_index,
                     anchor_index,
                 });
@@ -169,22 +161,13 @@ pub fn liftover_reader<R: BufRead>(
 
     // Stream raw BlastTab hits, keeping the FIRST hit per `(qi, si)` in raw input file order
     // for chromosome pairs that already contain anchors.
-    let mut seen_pairs: HashSet<(u32, u32)> = HashSet::new();
+    let mut seen_pairs: HashSet<(GeneRank, GeneRank)> = HashSet::new();
     let mut candidates_by_pair: Vec<Vec<CandidateHit>> = vec![Vec::new(); pair_count];
 
     while let Some(line) = reader.next_line()? {
         stats.total_hits_read += 1;
 
-        if config.is_self
-            && self_prefilter_drops_hit(
-                line.query,
-                line.subject,
-                line.pctid,
-                line.evalue,
-                line.score,
-                config.self_remove,
-            )
-        {
+        if config.is_self && self_prefilter_drops_hit(&line, config.self_remove) {
             if line.query == line.subject {
                 stats.self_identical_dropped += 1;
             } else {
@@ -207,25 +190,22 @@ pub fn liftover_reader<R: BufRead>(
             continue;
         };
 
-        let mut qi = qgene.rank.as_u32();
-        let mut si = sgene.rank.as_u32();
-        let mut qseqid = qgene.seqid.as_str();
-        let mut sseqid = sgene.seqid.as_str();
-
-        if config.is_self {
-            if qi == si {
+        let (qi, si, qseqid, sseqid) = match fold_and_filter_self(qgene, sgene, config.is_self) {
+            SelfFilterOutcome::Keep {
+                qi,
+                si,
+                qseqid,
+                sseqid,
+            } => (qi, si, qseqid, sseqid),
+            SelfFilterOutcome::SameGene => {
                 stats.self_same_gene_dropped += 1;
                 continue;
             }
-            if qi > si {
-                std::mem::swap(&mut qi, &mut si);
-                std::mem::swap(&mut qseqid, &mut sseqid);
-            }
-            if qseqid == sseqid && si - qi < SELF_SAME_CHR_MIN_DIAG_DIST {
+            SelfFilterOutcome::NearDiag => {
                 stats.self_near_diag_dropped += 1;
                 continue;
             }
-        }
+        };
 
         let Some(&pair_id) = pair_id_map.get(&(qseqid, sseqid)) else {
             stats.non_anchor_chr_pair_dropped += 1;
@@ -245,18 +225,11 @@ pub fn liftover_reader<R: BufRead>(
         });
     }
 
-    if stats.unmatched_hits_dropped > 0 {
-        let examples: Vec<String> = stats
-            .unmatched_examples
-            .iter()
-            .map(|(q, s)| format!("({q}, {s})"))
-            .collect();
-        eprintln!(
-            "warning: liftover dropped {} hit(s) with IDs absent from BED (examples: {})",
-            stats.unmatched_hits_dropped,
-            examples.join(", ")
-        );
-    }
+    warn_unmatched_bed_hits(
+        "liftover",
+        stats.unmatched_hits_dropped,
+        &stats.unmatched_examples,
+    );
 
     // Evaluate nearest-anchor L1 queries per chromosome pair in parallel while preserving
     // deterministic lexicographical `(qseqid, sseqid)` order and raw input candidate order.
@@ -267,7 +240,7 @@ pub fn liftover_reader<R: BufRead>(
         .collect();
 
     let mut working_blocks: Vec<Vec<Anchor>> = anchors.iter().map(|b| b.anchors.clone()).collect();
-    let mut accepted: HashMap<(u32, u32), i64> = HashMap::new();
+    let mut accepted: HashMap<(GeneRank, GeneRank), i64> = HashMap::new();
 
     for pair_outcomes in outcomes_by_pair {
         for outcome in pair_outcomes {
@@ -275,7 +248,7 @@ pub fn liftover_reader<R: BufRead>(
                 QueryOutcome::Existing { qi, si, score } => {
                     accepted.insert((qi, si), score);
                 }
-                QueryOutcome::Rescued {
+                QueryOutcome::Lifted {
                     qi,
                     si,
                     score,
@@ -283,12 +256,12 @@ pub fn liftover_reader<R: BufRead>(
                 } => {
                     accepted.insert((qi, si), score);
                     let query = qbed
-                        .by_rank(GeneRank(qi))
+                        .by_rank(qi)
                         .expect("validated query rank")
                         .gene_id
                         .clone();
                     let subject = sbed
-                        .by_rank(GeneRank(si))
+                        .by_rank(si)
                         .expect("validated subject rank")
                         .gene_id
                         .clone();
@@ -297,7 +270,7 @@ pub fn liftover_reader<R: BufRead>(
                         subject,
                         score: AnchorScore::lifted(score),
                     });
-                    stats.rescued_anchor_count += 1;
+                    stats.lifted_anchor_count += 1;
                 }
             }
         }
@@ -316,7 +289,7 @@ pub fn liftover_reader<R: BufRead>(
                 stats.existing_anchors_dropped += 1;
                 continue;
             };
-            let Some(&raw_score) = accepted.get(&(qrank.as_u32(), srank.as_u32())) else {
+            let Some(&raw_score) = accepted.get(&(qrank, srank)) else {
                 stats.existing_anchors_dropped += 1;
                 continue;
             };
@@ -352,7 +325,7 @@ pub fn liftover(
     qbed: &BedIndex,
     sbed: &BedIndex,
     config: &LiftoverConfig,
-) -> Result<LiftoverResult, LiftoverError> {
+) -> Result<LiftoverResult, IoError> {
     let anchors = read_anchors(anchors_path)?;
     let reader = BlastTabReader::from_path(blast_path)?;
     liftover_reader(reader, &anchors, qbed, sbed, config)
@@ -366,7 +339,7 @@ pub fn liftover_to_file(
     qbed: &BedIndex,
     sbed: &BedIndex,
     config: &LiftoverConfig,
-) -> Result<LiftoverResult, LiftoverError> {
+) -> Result<LiftoverResult, IoError> {
     let result = liftover(blast_path, anchors_path, qbed, sbed, config)?;
     write_anchors_to_path(output_path, &result.blocks)?;
     Ok(result)
@@ -414,7 +387,7 @@ fn query_chr_pair(
                 score: cand.score,
             });
         } else if best_dist < dist_u64 {
-            outcomes.push(QueryOutcome::Rescued {
+            outcomes.push(QueryOutcome::Lifted {
                 qi: cand.qi,
                 si: cand.si,
                 score: cand.score,

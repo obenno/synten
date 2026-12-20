@@ -1,19 +1,11 @@
-use std::process::Command;
+mod common;
 
 use tempfile::TempDir;
-
-fn synten_cmd(cwd: &TempDir) -> Command {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_synten"));
-    // Offline guarantee: zero external binaries (no LAST, no Python) discoverable via PATH
-    // and an empty working directory with no pre-existing files.
-    cmd.env("PATH", "").current_dir(cwd.path());
-    cmd
-}
 
 #[test]
 fn cli_version_runs_offline_and_exits_zero() {
     let dir = TempDir::new().expect("create tempdir");
-    let out = synten_cmd(&dir)
+    let out = common::synten_cmd(dir.path())
         .arg("--version")
         .output()
         .expect("spawn synten");
@@ -33,7 +25,10 @@ fn cli_version_runs_offline_and_exits_zero() {
 fn cli_help_and_no_args_run_offline_and_exits_zero() {
     let dir = TempDir::new().expect("create tempdir");
     for args in [&["--help"][..], &["-h"][..], &[][..]] {
-        let out = synten_cmd(&dir).args(args).output().expect("spawn synten");
+        let out = common::synten_cmd(dir.path())
+            .args(args)
+            .output()
+            .expect("spawn synten");
         assert!(
             out.status.success(),
             "expected exit 0 for args {args:?}, got {:?}",
@@ -51,7 +46,7 @@ fn cli_help_and_no_args_run_offline_and_exits_zero() {
 #[test]
 fn cli_unknown_flag_exits_two() {
     let dir = TempDir::new().expect("create tempdir");
-    let out = synten_cmd(&dir)
+    let out = common::synten_cmd(dir.path())
         .arg("--unknown-flag")
         .output()
         .expect("spawn synten");
@@ -65,7 +60,10 @@ fn cli_unknown_flag_exits_two() {
 #[test]
 fn cli_unknown_subcommand_exits_two() {
     let dir = TempDir::new().expect("create tempdir");
-    let out = synten_cmd(&dir).arg("nope").output().expect("spawn synten");
+    let out = common::synten_cmd(dir.path())
+        .arg("nope")
+        .output()
+        .expect("spawn synten");
     assert_eq!(out.status.code(), Some(2));
     assert!(
         !out.stderr.is_empty(),

@@ -1,32 +1,12 @@
-use std::fs;
-use std::io::{Cursor, Write};
-use std::path::PathBuf;
+mod common;
 
-use synten::io::{
-    AnchorScore, BedIndex, BedParseOptions, BlastTabReader, CompressionCodec, create_writer,
-};
+use std::fs;
+use std::io::Write;
+
+use common::{bed_from_lines, blast_reader, fixture_dir};
+use synten::io::{AnchorScore, BedIndex, BedParseOptions, CompressionCodec, create_writer};
 use synten::scan::{ScanConfig, ScanError, scan_filtered, scan_reader, scan_to_file};
 use tempfile::tempdir;
-
-fn bed_from_lines(lines: &[&str]) -> BedIndex {
-    let text = lines.join("\n") + "\n";
-    BedIndex::from_reader(
-        Cursor::new(text.into_bytes()),
-        "test.bed",
-        BedParseOptions::default(),
-    )
-    .expect("valid test BED")
-}
-
-fn blast_reader(rows: &[(&str, &str, f64)]) -> BlastTabReader<Cursor<Vec<u8>>> {
-    let mut text = String::new();
-    for (q, s, score) in rows {
-        text.push_str(&format!(
-            "{q}\t{s}\t95.00\t200\t10\t0\t1\t200\t1\t200\t1e-50\t{score}\n"
-        ));
-    }
-    BlastTabReader::new(Cursor::new(text.into_bytes()), "test.filtered")
-}
 
 #[test]
 fn clusters_collinear_hits_at_exact_dist_and_min_size_boundaries() {
@@ -429,7 +409,7 @@ fn zero_anchor_canonical_vs_jcvi_compat_and_ignore_flag() {
 #[test]
 fn scan_filtered_supports_transparent_zstd_and_gzip_inputs() {
     let dir = tempdir().expect("tempdir");
-    let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/cross_small");
+    let fixtures = fixture_dir("cross_small");
     let qbed = BedIndex::from_path(fixtures.join("A.bed"), BedParseOptions::default())
         .expect("load A.bed");
     let sbed = BedIndex::from_path(fixtures.join("B.bed"), BedParseOptions::default())
@@ -559,12 +539,6 @@ fn self_comparison_intrabound_rejects_edge_when_either_endpoint_is_below_bound()
     };
     let res = scan_reader(blast_reader(&hits), &bed, &bed, &cfg).expect("scan succeeds");
     assert!(res.blocks.is_empty());
-}
-
-fn fixture_dir(rel: &str) -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures")
-        .join(rel)
 }
 
 fn assert_golden_scan_parity(

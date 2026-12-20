@@ -16,9 +16,7 @@ use crate::io::{
     BedIndex, BedParseOptions, CompressMode, IoError, resolve_existing_input_path,
     strip_compression_ext,
 };
-use crate::liftover::{
-    DEFAULT_DIST as LIFTOVER_DEFAULT_DIST, LiftoverConfig, LiftoverError, liftover_to_file,
-};
+use crate::liftover::{DEFAULT_DIST as LIFTOVER_DEFAULT_DIST, LiftoverConfig, liftover_to_file};
 use crate::scan::{
     DEFAULT_DIST as SCAN_DEFAULT_DIST, DEFAULT_INTRABOUND, DEFAULT_MIN_SIZE, ScanConfig, ScanError,
     scan_to_file,
@@ -51,12 +49,6 @@ impl From<IoError> for CliError {
 
 impl From<ScanError> for CliError {
     fn from(err: ScanError) -> Self {
-        Self::Runtime(err.to_string())
-    }
-}
-
-impl From<LiftoverError> for CliError {
-    fn from(err: LiftoverError) -> Self {
         Self::Runtime(err.to_string())
     }
 }
@@ -169,21 +161,33 @@ enum AlignMode {
 }
 
 #[derive(Debug, Args)]
-struct OrthologArgs {
-    /// Query species name or path prefix (resolves `<A>.bed`).
-    a: PathBuf,
+struct BedArgs {
+    /// Query BED file (inferred from `<q>.<s>.*` filename if omitted).
+    #[arg(long)]
+    qbed: Option<PathBuf>,
 
-    /// Subject species name or path prefix (resolves `<B>.bed`).
-    b: PathBuf,
+    /// Subject BED file (inferred from `<q>.<s>.*` filename if omitted).
+    #[arg(long)]
+    sbed: Option<PathBuf>,
+}
 
-    /// Sequence molecule type for live LAST alignment (`prot` or `nucl`; optional when reusing saved `.last`).
-    #[arg(long, value_enum)]
-    dbtype: Option<DbType>,
+#[derive(Debug, Args)]
+struct RawHitOpts {
+    /// Percent-identity threshold for inline Self Comparison pre-filtering (`pctid >= self_remove && evalue <= 0.01`).
+    #[arg(
+        long = "self_remove",
+        alias = "self-remove",
+        default_value_t = DEFAULT_SELF_REMOVE
+    )]
+    self_remove: f64,
 
-    /// Molecule mode alias for `--dbtype` (`protein` or `cds`; optional when reusing saved `.last`).
-    #[arg(long, value_enum)]
-    mode: Option<AlignMode>,
+    /// Preserve raw gene IDs without stripping `|...` or single-character `.N` suffixes.
+    #[arg(long = "no_strip_names", alias = "no-strip-names")]
+    no_strip_names: bool,
+}
 
+#[derive(Debug, Args)]
+struct FilterOpts {
     /// Strict minimum C-score ratio (`score / max(best_q, best_s) > cscore`).
     #[arg(long, default_value_t = DEFAULT_CSCORE)]
     cscore: f64,
@@ -197,6 +201,13 @@ struct OrthologArgs {
     )]
     tandem_nmax: usize,
 
+    /// Optional `.anchors` file whose gene pairs are excluded symmetrically before C-score maxima.
+    #[arg(long, value_name = "ANCHORS")]
+    exclude: Option<PathBuf>,
+}
+
+#[derive(Debug, Args)]
+struct ScanOpts {
     /// Maximum 2D Chebyshev rank gap (`del_x <= dist && |del_y| <= dist`).
     #[arg(long, default_value_t = SCAN_DEFAULT_DIST)]
     dist: u32,
@@ -214,29 +225,39 @@ struct OrthologArgs {
     #[arg(long, default_value_t = DEFAULT_INTRABOUND)]
     intrabound: u32,
 
+    /// Allow zero anchors without failing under `--jcvi-compat`.
+    #[arg(long = "ignore_zero_anchor", alias = "ignore-zero-anchor")]
+    ignore_zero_anchor: bool,
+}
+
+#[derive(Debug, Args)]
+struct OrthologArgs {
+    /// Query species name or path prefix (resolves `<A>.bed`).
+    a: PathBuf,
+
+    /// Subject species name or path prefix (resolves `<B>.bed`).
+    b: PathBuf,
+
+    /// Sequence molecule type for live LAST alignment (`prot` or `nucl`; optional when reusing saved `.last`).
+    #[arg(long, value_enum)]
+    dbtype: Option<DbType>,
+
+    /// Molecule mode alias for `--dbtype` (`protein` or `cds`; optional when reusing saved `.last`).
+    #[arg(long, value_enum)]
+    mode: Option<AlignMode>,
+
+    #[command(flatten)]
+    filter: FilterOpts,
+
+    #[command(flatten)]
+    scan: ScanOpts,
+
     /// Strict Manhattan (L1) distance cutoff for liftover rescue (defaults to `dist / 2`).
     #[arg(long = "liftover_dist", alias = "liftover-dist")]
     liftover_dist: Option<u32>,
 
-    /// Optional `.anchors` file whose gene pairs are excluded symmetrically before C-score maxima.
-    #[arg(long, value_name = "ANCHORS")]
-    exclude: Option<PathBuf>,
-
-    /// Percent-identity threshold for inline Self Comparison pre-filtering (`pctid >= self_remove && evalue <= 0.01`).
-    #[arg(
-        long = "self_remove",
-        alias = "self-remove",
-        default_value_t = DEFAULT_SELF_REMOVE
-    )]
-    self_remove: f64,
-
-    /// Preserve raw gene IDs without stripping `|...` or single-character `.N` suffixes.
-    #[arg(long = "no_strip_names", alias = "no-strip-names")]
-    no_strip_names: bool,
-
-    /// Allow zero anchors without failing under `--jcvi-compat`.
-    #[arg(long = "ignore_zero_anchor", alias = "ignore-zero-anchor")]
-    ignore_zero_anchor: bool,
+    #[command(flatten)]
+    raw: RawHitOpts,
 
     /// Accepted as a silent no-op for drop-in JCVI script compatibility (plotting is out of scope).
     #[arg(long = "no_dotplot", alias = "no-dotplot")]
@@ -270,30 +291,11 @@ struct ScanArgs {
     /// Output `.anchors` file path.
     anchors: PathBuf,
 
-    /// Query BED file (inferred from `<q>.<s>.*` filename if omitted).
-    #[arg(long)]
-    qbed: Option<PathBuf>,
+    #[command(flatten)]
+    beds: BedArgs,
 
-    /// Subject BED file (inferred from `<q>.<s>.*` filename if omitted).
-    #[arg(long)]
-    sbed: Option<PathBuf>,
-
-    /// Maximum 2D Chebyshev rank gap (`del_x <= dist && |del_y| <= dist`).
-    #[arg(long, default_value_t = SCAN_DEFAULT_DIST)]
-    dist: u32,
-
-    /// Minimum distinct genes on both query and subject sides per synteny block.
-    #[arg(
-        short = 'n',
-        long = "min_size",
-        alias = "min-size",
-        default_value_t = DEFAULT_MIN_SIZE
-    )]
-    min_size: usize,
-
-    /// Minimum diagonal distance `min(|qi - si|, |qj - sj|)` required to union hits on Self Comparison.
-    #[arg(long, default_value_t = DEFAULT_INTRABOUND)]
-    intrabound: u32,
+    #[command(flatten)]
+    scan: ScanOpts,
 
     /// Optional raw BlastTab file to run Manhattan (L1) liftover rescue immediately after scanning.
     #[arg(long, value_name = "BLAST")]
@@ -303,21 +305,8 @@ struct ScanArgs {
     #[arg(long = "liftover_dist", alias = "liftover-dist")]
     liftover_dist: Option<u32>,
 
-    /// Preserve raw gene IDs without stripping `|...` or single-character `.N` suffixes (for `--liftover`).
-    #[arg(long = "no_strip_names", alias = "no-strip-names")]
-    no_strip_names: bool,
-
-    /// Percent-identity threshold for inline Self Comparison pre-filtering (for `--liftover`).
-    #[arg(
-        long = "self_remove",
-        alias = "self-remove",
-        default_value_t = DEFAULT_SELF_REMOVE
-    )]
-    self_remove: f64,
-
-    /// Allow zero anchors without failing under `--jcvi-compat`.
-    #[arg(long = "ignore_zero_anchor", alias = "ignore-zero-anchor")]
-    ignore_zero_anchor: bool,
+    #[command(flatten)]
+    raw: RawHitOpts,
 }
 
 #[derive(Debug, Args)]
@@ -328,13 +317,8 @@ struct LiftoverArgs {
     /// Input `.anchors` file to rescue hits into.
     anchors: PathBuf,
 
-    /// Query BED file (inferred from `<q>.<s>.*` filename if omitted).
-    #[arg(long)]
-    qbed: Option<PathBuf>,
-
-    /// Subject BED file (inferred from `<q>.<s>.*` filename if omitted).
-    #[arg(long)]
-    sbed: Option<PathBuf>,
+    #[command(flatten)]
+    beds: BedArgs,
 
     /// Strict Manhattan (L1) rank distance cutoff (`0 < d_L1 < dist`).
     #[arg(long, default_value_t = LIFTOVER_DEFAULT_DIST)]
@@ -344,17 +328,8 @@ struct LiftoverArgs {
     #[arg(short = 'o', long = "output", value_name = "PATH")]
     output: Option<PathBuf>,
 
-    /// Preserve raw gene IDs without stripping `|...` or single-character `.N` suffixes.
-    #[arg(long = "no_strip_names", alias = "no-strip-names")]
-    no_strip_names: bool,
-
-    /// Percent-identity threshold for inline Self Comparison pre-filtering (`pctid >= self_remove && evalue <= 0.01`).
-    #[arg(
-        long = "self_remove",
-        alias = "self-remove",
-        default_value_t = DEFAULT_SELF_REMOVE
-    )]
-    self_remove: f64,
+    #[command(flatten)]
+    raw: RawHitOpts,
 }
 
 #[derive(Debug, Args)]
@@ -362,46 +337,18 @@ struct BlastfilterArgs {
     /// Input raw BlastTab file (`.last`, `.last.zst`, or `.last.gz`).
     blast: PathBuf,
 
-    /// Query BED file (inferred from `<q>.<s>.*` filename if omitted).
-    #[arg(long)]
-    qbed: Option<PathBuf>,
-
-    /// Subject BED file (inferred from `<q>.<s>.*` filename if omitted).
-    #[arg(long)]
-    sbed: Option<PathBuf>,
+    #[command(flatten)]
+    beds: BedArgs,
 
     /// Output filtered file base path (defaults to `<blast>.filtered`).
     #[arg(short = 'o', long = "output", value_name = "PATH")]
     output: Option<PathBuf>,
 
-    /// Strict minimum C-score ratio (`score / max(best_q, best_s) > cscore`).
-    #[arg(long, default_value_t = DEFAULT_CSCORE)]
-    cscore: f64,
+    #[command(flatten)]
+    filter: FilterOpts,
 
-    /// Maximum same-chromosome rank distance for tandem collapse (`0` disables tandem collapse).
-    #[arg(
-        long = "tandem_Nmax",
-        alias = "tandem-nmax",
-        alias = "tandem_nmax",
-        default_value_t = DEFAULT_TANDEM_NMAX
-    )]
-    tandem_nmax: usize,
-
-    /// Percent-identity threshold for inline Self Comparison pre-filtering (`pctid >= self_remove && evalue <= 0.01`).
-    #[arg(
-        long = "self_remove",
-        alias = "self-remove",
-        default_value_t = DEFAULT_SELF_REMOVE
-    )]
-    self_remove: f64,
-
-    /// Optional `.anchors` file whose gene pairs are excluded symmetrically before C-score maxima.
-    #[arg(long, value_name = "ANCHORS")]
-    exclude: Option<PathBuf>,
-
-    /// Preserve raw gene IDs without stripping `|...` or single-character `.N` suffixes.
-    #[arg(long = "no_strip_names", alias = "no-strip-names")]
-    no_strip_names: bool,
+    #[command(flatten)]
+    raw: RawHitOpts,
 }
 
 /// Execute the `synten` CLI with the given argv iterator.
@@ -503,15 +450,15 @@ fn find_saved_last(
     out_dir: Option<&Path>,
     last_filename: &Path,
 ) -> Option<PathBuf> {
-    if let Some(dir) = out_dir
-        && let Some(found) = resolve_existing_input_path(dir.join(last_filename))
-    {
-        return Some(found);
+    if let Some(dir) = out_dir {
+        if let Some(found) = resolve_existing_input_path(dir.join(last_filename)) {
+            return Some(found);
+        }
     }
-    if let Some(parent) = a_prefix.parent().filter(|p| !p.as_os_str().is_empty())
-        && let Some(found) = resolve_existing_input_path(parent.join(last_filename))
-    {
-        return Some(found);
+    if let Some(parent) = a_prefix.parent().filter(|p| !p.as_os_str().is_empty()) {
+        if let Some(found) = resolve_existing_input_path(parent.join(last_filename)) {
+            return Some(found);
+        }
     }
     resolve_existing_input_path(last_filename)
 }
@@ -519,8 +466,8 @@ fn find_saved_last(
 fn run_ortholog(global: &GlobalOpts, args: &OrthologArgs) -> Result<(), CliError> {
     let _ = args.no_dotplot;
     validate_dbtype_mode(args.dbtype, args.mode)?;
-    validate_cscore(args.cscore)?;
-    validate_self_remove(args.self_remove)?;
+    validate_cscore(args.filter.cscore)?;
+    validate_self_remove(args.raw.self_remove)?;
 
     if args.force_align {
         return Err(CliError::Runtime(
@@ -560,8 +507,7 @@ fn run_ortholog(global: &GlobalOpts, args: &OrthologArgs) -> Result<(), CliError
 
     let is_self =
         global.is_self || args.a == args.b || is_self_comparison(&qbed_path, &sbed_path, false);
-    let (qbed, sbed_opt) = load_beds(&qbed_path, &sbed_path, is_self, global.bed_options())?;
-    let sbed = sbed_opt.as_ref().unwrap_or(&qbed);
+    let beds = load_beds(&qbed_path, &sbed_path, is_self, global.bed_options())?;
 
     let filtered_base = resolve_explicit_output(
         global.out_dir.as_deref(),
@@ -578,51 +524,51 @@ fn run_ortholog(global: &GlobalOpts, args: &OrthologArgs) -> Result<(), CliError
 
     // Always recompute downstream Rust stages (ADR-0003) from the reused `.last` alignment.
     let filter_config = FilterConfig {
-        cscore: args.cscore,
-        tandem_nmax: args.tandem_nmax,
-        is_self,
-        self_remove: args.self_remove,
-        no_strip_names: args.no_strip_names,
+        cscore: args.filter.cscore,
+        tandem_nmax: args.filter.tandem_nmax,
+        is_self: beds.is_self,
+        self_remove: args.raw.self_remove,
+        no_strip_names: args.raw.no_strip_names,
         compress: global.effective_compress(),
         jcvi_compat: global.jcvi_compat,
-        exclude_anchors: args.exclude.clone(),
+        exclude_anchors: args.filter.exclude.clone(),
     };
     let filter_out = filter_blast_file(
         &saved_last_path,
-        &qbed,
-        sbed,
+        &beds.qbed,
+        beds.sbed(),
         &filtered_base,
         &filter_config,
     )?;
 
     let scan_config = ScanConfig {
-        dist: args.dist,
-        min_size: args.min_size,
-        intrabound: args.intrabound,
-        is_self,
+        dist: args.scan.dist,
+        min_size: args.scan.min_size,
+        intrabound: args.scan.intrabound,
+        is_self: beds.is_self,
         jcvi_compat: global.jcvi_compat,
-        ignore_zero_anchor: args.ignore_zero_anchor,
+        ignore_zero_anchor: args.scan.ignore_zero_anchor,
     };
     scan_to_file(
         &filter_out.filtered_path,
         &anchors_path,
-        &qbed,
-        sbed,
+        &beds.qbed,
+        beds.sbed(),
         &scan_config,
     )?;
 
     let liftover_config = LiftoverConfig {
-        dist: args.liftover_dist.unwrap_or(args.dist / 2),
-        is_self,
-        self_remove: args.self_remove,
-        no_strip_names: args.no_strip_names,
+        dist: args.liftover_dist.unwrap_or(args.scan.dist / 2),
+        is_self: beds.is_self,
+        self_remove: args.raw.self_remove,
+        no_strip_names: args.raw.no_strip_names,
     };
     liftover_to_file(
         &saved_last_path,
         &anchors_path,
         &lifted_path,
-        &qbed,
-        sbed,
+        &beds.qbed,
+        beds.sbed(),
         &liftover_config,
     )?;
 
@@ -701,31 +647,57 @@ fn resolve_explicit_output(out_dir: Option<&Path>, path: &Path) -> PathBuf {
     }
 }
 
+struct LoadedBeds {
+    qbed: BedIndex,
+    sbed: Option<BedIndex>,
+    is_self: bool,
+}
+
+impl LoadedBeds {
+    fn sbed(&self) -> &BedIndex {
+        self.sbed.as_ref().unwrap_or(&self.qbed)
+    }
+}
+
 fn load_beds(
     qbed_path: &Path,
     sbed_path: &Path,
     is_self: bool,
     bed_opts: BedParseOptions,
-) -> Result<(BedIndex, Option<BedIndex>), CliError> {
+) -> Result<LoadedBeds, CliError> {
     let qbed = BedIndex::from_path(qbed_path, bed_opts)?;
     let sbed = if is_self && is_self_comparison(qbed_path, sbed_path, false) {
         None
     } else {
         Some(BedIndex::from_path(sbed_path, bed_opts)?)
     };
-    Ok((qbed, sbed))
+    Ok(LoadedBeds {
+        qbed,
+        sbed,
+        is_self,
+    })
+}
+
+fn resolve_and_load_beds(
+    global: &GlobalOpts,
+    bed_args: &BedArgs,
+    hint_paths: &[&Path],
+) -> Result<LoadedBeds, CliError> {
+    let (qbed_path, sbed_path) = resolve_bed_paths(
+        bed_args.qbed.as_deref(),
+        bed_args.sbed.as_deref(),
+        hint_paths,
+    )?;
+    let is_self = is_self_comparison(&qbed_path, &sbed_path, global.is_self);
+    load_beds(&qbed_path, &sbed_path, is_self, global.bed_options())
 }
 
 fn run_blastfilter(global: &GlobalOpts, args: &BlastfilterArgs) -> Result<(), CliError> {
-    validate_cscore(args.cscore)?;
-    validate_self_remove(args.self_remove)?;
+    validate_cscore(args.filter.cscore)?;
+    validate_self_remove(args.raw.self_remove)?;
     global.ensure_out_dir()?;
 
-    let (qbed_path, sbed_path) =
-        resolve_bed_paths(args.qbed.as_deref(), args.sbed.as_deref(), &[&args.blast])?;
-    let is_self = is_self_comparison(&qbed_path, &sbed_path, global.is_self);
-    let (qbed, sbed_opt) = load_beds(&qbed_path, &sbed_path, is_self, global.bed_options())?;
-    let sbed = sbed_opt.as_ref().unwrap_or(&qbed);
+    let beds = resolve_and_load_beds(global, &args.beds, &[&args.blast])?;
 
     let output_base = match &args.output {
         Some(path) => resolve_explicit_output(global.out_dir.as_deref(), path),
@@ -733,17 +705,17 @@ fn run_blastfilter(global: &GlobalOpts, args: &BlastfilterArgs) -> Result<(), Cl
     };
 
     let config = FilterConfig {
-        cscore: args.cscore,
-        tandem_nmax: args.tandem_nmax,
-        is_self,
-        self_remove: args.self_remove,
-        no_strip_names: args.no_strip_names,
+        cscore: args.filter.cscore,
+        tandem_nmax: args.filter.tandem_nmax,
+        is_self: beds.is_self,
+        self_remove: args.raw.self_remove,
+        no_strip_names: args.raw.no_strip_names,
         compress: global.effective_compress(),
         jcvi_compat: global.jcvi_compat,
-        exclude_anchors: args.exclude.clone(),
+        exclude_anchors: args.filter.exclude.clone(),
     };
 
-    filter_blast_file(&args.blast, &qbed, sbed, output_base, &config)?;
+    filter_blast_file(&args.blast, &beds.qbed, beds.sbed(), output_base, &config)?;
     Ok(())
 }
 
@@ -759,44 +731,43 @@ fn default_lifted_anchors_path(anchors_path: &Path) -> PathBuf {
 }
 
 fn run_scan(global: &GlobalOpts, args: &ScanArgs) -> Result<(), CliError> {
-    validate_self_remove(args.self_remove)?;
+    validate_self_remove(args.raw.self_remove)?;
     global.ensure_out_dir()?;
 
-    let (qbed_path, sbed_path) = resolve_bed_paths(
-        args.qbed.as_deref(),
-        args.sbed.as_deref(),
-        &[&args.filtered, &args.anchors],
-    )?;
-    let is_self = is_self_comparison(&qbed_path, &sbed_path, global.is_self);
-    let (qbed, sbed_opt) = load_beds(&qbed_path, &sbed_path, is_self, global.bed_options())?;
-    let sbed = sbed_opt.as_ref().unwrap_or(&qbed);
+    let beds = resolve_and_load_beds(global, &args.beds, &[&args.filtered, &args.anchors])?;
 
     let anchors_path = resolve_explicit_output(global.out_dir.as_deref(), &args.anchors);
     let scan_config = ScanConfig {
-        dist: args.dist,
-        min_size: args.min_size,
-        intrabound: args.intrabound,
-        is_self,
+        dist: args.scan.dist,
+        min_size: args.scan.min_size,
+        intrabound: args.scan.intrabound,
+        is_self: beds.is_self,
         jcvi_compat: global.jcvi_compat,
-        ignore_zero_anchor: args.ignore_zero_anchor,
+        ignore_zero_anchor: args.scan.ignore_zero_anchor,
     };
 
-    scan_to_file(&args.filtered, &anchors_path, &qbed, sbed, &scan_config)?;
+    scan_to_file(
+        &args.filtered,
+        &anchors_path,
+        &beds.qbed,
+        beds.sbed(),
+        &scan_config,
+    )?;
 
     if let Some(blast_path) = &args.liftover {
         let lifted_path = default_lifted_anchors_path(&anchors_path);
         let liftover_config = LiftoverConfig {
-            dist: args.liftover_dist.unwrap_or(args.dist / 2),
-            is_self,
-            self_remove: args.self_remove,
-            no_strip_names: args.no_strip_names,
+            dist: args.liftover_dist.unwrap_or(args.scan.dist / 2),
+            is_self: beds.is_self,
+            self_remove: args.raw.self_remove,
+            no_strip_names: args.raw.no_strip_names,
         };
         liftover_to_file(
             blast_path,
             &anchors_path,
             &lifted_path,
-            &qbed,
-            sbed,
+            &beds.qbed,
+            beds.sbed(),
             &liftover_config,
         )?;
     }
@@ -805,17 +776,10 @@ fn run_scan(global: &GlobalOpts, args: &ScanArgs) -> Result<(), CliError> {
 }
 
 fn run_liftover(global: &GlobalOpts, args: &LiftoverArgs) -> Result<(), CliError> {
-    validate_self_remove(args.self_remove)?;
+    validate_self_remove(args.raw.self_remove)?;
     global.ensure_out_dir()?;
 
-    let (qbed_path, sbed_path) = resolve_bed_paths(
-        args.qbed.as_deref(),
-        args.sbed.as_deref(),
-        &[&args.blast, &args.anchors],
-    )?;
-    let is_self = is_self_comparison(&qbed_path, &sbed_path, global.is_self);
-    let (qbed, sbed_opt) = load_beds(&qbed_path, &sbed_path, is_self, global.bed_options())?;
-    let sbed = sbed_opt.as_ref().unwrap_or(&qbed);
+    let beds = resolve_and_load_beds(global, &args.beds, &[&args.blast, &args.anchors])?;
 
     let output_path = match &args.output {
         Some(path) => resolve_explicit_output(global.out_dir.as_deref(), path),
@@ -833,17 +797,17 @@ fn run_liftover(global: &GlobalOpts, args: &LiftoverArgs) -> Result<(), CliError
 
     let config = LiftoverConfig {
         dist: args.dist,
-        is_self,
-        self_remove: args.self_remove,
-        no_strip_names: args.no_strip_names,
+        is_self: beds.is_self,
+        self_remove: args.raw.self_remove,
+        no_strip_names: args.raw.no_strip_names,
     };
 
     liftover_to_file(
         &args.blast,
         &args.anchors,
         &output_path,
-        &qbed,
-        sbed,
+        &beds.qbed,
+        beds.sbed(),
         &config,
     )?;
     Ok(())
