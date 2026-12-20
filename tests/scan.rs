@@ -317,6 +317,48 @@ fn self_comparison_diag40_only_applies_to_same_chromosome_hits() {
 }
 
 #[test]
+fn self_comparison_uses_qbed_rank_space_even_when_sbed_is_smaller_and_distinct() {
+    let q_lines: Vec<String> = (0..320)
+        .map(|i| format!("Chr1\t{}\t{}\tS1g{i:03}\t0\t+", i * 1000, i * 1000 + 500))
+        .collect();
+    let qbed = bed_from_lines(&q_lines.iter().map(String::as_str).collect::<Vec<_>>());
+    // Distinct and much smaller sbed: would panic on out-of-bounds rank or corrupt gene IDs
+    // if `scan_reader` did not bind `sbed = qbed` when `is_self` is true.
+    let smaller_distinct_sbed =
+        bed_from_lines(&["ChrX\t0\t100\tOther0\t0\t+", "ChrX\t200\t300\tOther1\t0\t+"]);
+
+    let hits = [
+        ("S1g300", "S1g000", 500.0), // reversed -> folded to (0, 300)
+        ("S1g001", "S1g301", 501.0),
+        ("S1g002", "S1g302", 502.0),
+        ("S1g003", "S1g303", 503.0),
+    ];
+
+    let cfg = ScanConfig {
+        is_self: true,
+        ..ScanConfig::default()
+    };
+    let res = scan_reader(blast_reader(&hits), &qbed, &smaller_distinct_sbed, &cfg)
+        .expect("self scan must use qbed rank space without panicking");
+
+    assert_eq!(res.blocks.len(), 1);
+    let pairs: Vec<(&str, &str)> = res.blocks[0]
+        .anchors
+        .iter()
+        .map(|a| (a.query.as_str(), a.subject.as_str()))
+        .collect();
+    assert_eq!(
+        pairs,
+        vec![
+            ("S1g000", "S1g300"),
+            ("S1g001", "S1g301"),
+            ("S1g002", "S1g302"),
+            ("S1g003", "S1g303"),
+        ]
+    );
+}
+
+#[test]
 fn zero_anchor_canonical_vs_jcvi_compat_and_ignore_flag() {
     let q_lines: Vec<String> = (0..5)
         .map(|i| format!("Chr1\t{}\t{}\tAq{i:02}\t0\t+", i * 1000, i * 1000 + 500))

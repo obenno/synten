@@ -1177,3 +1177,287 @@ fn ortholog_self_jcvi_compat_default_cwd_writes_inverse_to_cwd_not_input_subdir(
         fs::read_to_string(golden.join("S.S.lifted.anchors")).expect("read golden lifted")
     );
 }
+
+#[test]
+fn blastfilter_cli_self_comparison_canonical_inline_vs_jcvi_compat_match_golden() {
+    let dir = TempDir::new().expect("tempdir");
+    copy_fixture_files("self_small", &["S.bed", "S.S.last"], dir.path());
+    let golden = fixtures_dir().join("self_small");
+    let expected_filtered =
+        fs::read_to_string(golden.join("S.S.last.P98L0.inverse.filtered")).expect("filtered");
+    let expected_inverse =
+        fs::read_to_string(golden.join("S.S.last.P98L0.inverse")).expect("inverse");
+
+    // Canonical inline self-comparison: no .P98L0.inverse written, emits .filtered.zst.
+    let canon_dir = dir.path().join("canon_out");
+    let out_canon = synten_cmd(dir.path())
+        .args(["blastfilter", "S.S.last", "--out-dir"])
+        .arg(&canon_dir)
+        .output()
+        .expect("run self blastfilter canonical");
+    assert!(
+        out_canon.status.success(),
+        "self canonical blastfilter failed: {}",
+        String::from_utf8_lossy(&out_canon.stderr)
+    );
+    assert!(
+        !canon_dir.join("S.S.last.P98L0.inverse").exists(),
+        "canonical self blastfilter must not write .P98L0.inverse"
+    );
+    let canon_filtered = canon_dir.join("S.S.last.filtered.zst");
+    assert!(canon_filtered.is_file());
+    assert_eq!(read_decoded(&canon_filtered), expected_filtered);
+
+    // --jcvi-compat self-comparison: emits plain .P98L0.inverse and plain .filtered.
+    let compat_dir = dir.path().join("compat_out");
+    let out_compat = synten_cmd(dir.path())
+        .args(["blastfilter", "S.S.last", "--jcvi-compat", "--out-dir"])
+        .arg(&compat_dir)
+        .output()
+        .expect("run self blastfilter compat");
+    assert!(
+        out_compat.status.success(),
+        "self compat blastfilter failed: {}",
+        String::from_utf8_lossy(&out_compat.stderr)
+    );
+    assert_eq!(
+        fs::read_to_string(compat_dir.join("S.S.last.P98L0.inverse")).expect("read inverse"),
+        expected_inverse
+    );
+    assert_eq!(
+        fs::read_to_string(compat_dir.join("S.S.last.filtered")).expect("read filtered"),
+        expected_filtered
+    );
+}
+
+#[test]
+fn explicit_self_flag_with_distinct_sbed_path_uses_qbed_consistently_across_cli_stages() {
+    let dir = TempDir::new().expect("tempdir");
+    copy_fixture_files("self_small", &["S.bed", "S.S.last"], dir.path());
+    // Distinct --sbed path with mismatched/smaller content: under explicit --self,
+    // CLI `load_beds` must reuse `qbed` and never fail/panic/corrupt gene IDs.
+    fs::write(dir.path().join("other.bed"), "ChrX\t0\t100\tOther0\t0\t+\n").unwrap();
+
+    let golden = fixtures_dir().join("self_small");
+    let out_dir = dir.path().join("out");
+
+    let out_filter = synten_cmd(dir.path())
+        .args([
+            "blastfilter",
+            "S.S.last",
+            "--qbed",
+            "S.bed",
+            "--sbed",
+            "other.bed",
+            "--self",
+            "--compress",
+            "none",
+            "--out-dir",
+        ])
+        .arg(&out_dir)
+        .output()
+        .expect("run --self blastfilter");
+    assert!(
+        out_filter.status.success(),
+        "--self blastfilter failed: {}",
+        String::from_utf8_lossy(&out_filter.stderr)
+    );
+    assert_eq!(
+        fs::read_to_string(out_dir.join("S.S.last.filtered")).unwrap(),
+        fs::read_to_string(golden.join("S.S.last.P98L0.inverse.filtered")).unwrap()
+    );
+
+    let out_scan = synten_cmd(dir.path())
+        .args([
+            "scan",
+            "out/S.S.last.filtered",
+            "S.S.anchors",
+            "--qbed",
+            "S.bed",
+            "--sbed",
+            "other.bed",
+            "--self",
+            "--liftover",
+            "S.S.last",
+            "--out-dir",
+        ])
+        .arg(&out_dir)
+        .output()
+        .expect("run --self scan");
+    assert!(
+        out_scan.status.success(),
+        "--self scan failed: {}",
+        String::from_utf8_lossy(&out_scan.stderr)
+    );
+    assert_eq!(
+        fs::read_to_string(out_dir.join("S.S.anchors")).unwrap(),
+        fs::read_to_string(golden.join("S.S.anchors")).unwrap()
+    );
+    assert_eq!(
+        fs::read_to_string(out_dir.join("S.S.lifted.anchors")).unwrap(),
+        fs::read_to_string(golden.join("S.S.lifted.anchors")).unwrap()
+    );
+}
+
+#[test]
+fn liftover_and_scan_out_dir_rebase_default_and_explicit_outputs() {
+    let dir = TempDir::new().expect("tempdir");
+    let inputs = dir.path().join("inputs");
+    fs::create_dir(&inputs).expect("create inputs dir");
+    copy_fixture_files(
+        "cross_small",
+        &[
+            "A.bed",
+            "B.bed",
+            "A.B.last",
+            "A.B.last.filtered",
+            "A.B.anchors",
+        ],
+        &inputs,
+    );
+    let golden = fixtures_dir().join("cross_small");
+    let expected_anchors = fs::read_to_string(golden.join("A.B.anchors")).expect("anchors");
+    let expected_lifted = fs::read_to_string(golden.join("A.B.lifted.anchors")).expect("lifted");
+
+    // 1) `liftover --out-dir` without `-o` rebases `inputs/A.B.anchors` -> `<out-dir>/A.B.lifted.anchors`.
+    let liftover_out = dir.path().join("liftover_out");
+    let out_lo = synten_cmd(dir.path())
+        .args([
+            "liftover",
+            "inputs/A.B.last",
+            "inputs/A.B.anchors",
+            "--out-dir",
+        ])
+        .arg(&liftover_out)
+        .output()
+        .expect("run liftover --out-dir without -o");
+    assert!(
+        out_lo.status.success(),
+        "liftover --out-dir failed: {}",
+        String::from_utf8_lossy(&out_lo.stderr)
+    );
+    assert_eq!(
+        fs::read_to_string(liftover_out.join("A.B.lifted.anchors")).expect("read rebased lifted"),
+        expected_lifted
+    );
+    assert!(
+        !inputs.join("A.B.lifted.anchors").exists(),
+        "liftover --out-dir must not write into input directory"
+    );
+
+    // 2) `scan --out-dir` with `--liftover` writes both `.anchors` and `.lifted.anchors` under `--out-dir`.
+    let scan_out = dir.path().join("scan_out");
+    let out_scan = synten_cmd(dir.path())
+        .args([
+            "scan",
+            "inputs/A.B.last.filtered",
+            "A.B.anchors",
+            "--liftover",
+            "inputs/A.B.last",
+            "--out-dir",
+        ])
+        .arg(&scan_out)
+        .output()
+        .expect("run scan --out-dir with --liftover");
+    assert!(
+        out_scan.status.success(),
+        "scan --out-dir failed: {}",
+        String::from_utf8_lossy(&out_scan.stderr)
+    );
+    assert_eq!(
+        fs::read_to_string(scan_out.join("A.B.anchors")).expect("read scan anchors"),
+        expected_anchors
+    );
+    assert_eq!(
+        fs::read_to_string(scan_out.join("A.B.lifted.anchors")).expect("read scan lifted"),
+        expected_lifted
+    );
+}
+
+#[test]
+fn bed_inference_finds_sibling_directory_beds_and_supports_partial_explicit_flags() {
+    let dir = TempDir::new().expect("tempdir");
+    let inputs = dir.path().join("inputs");
+    fs::create_dir(&inputs).expect("create inputs dir");
+    copy_fixture_files("cross_small", &["A.bed", "B.bed", "A.B.last"], &inputs);
+
+    let expected_filtered =
+        fs::read_to_string(fixtures_dir().join("cross_small/A.B.last.filtered")).expect("golden");
+
+    // 1) Sibling-directory lookup: inputs/A.B.last infers inputs/A.bed and inputs/B.bed (none in CWD).
+    let out_sibling = dir.path().join("out_sibling");
+    let run_sibling = synten_cmd(dir.path())
+        .args([
+            "blastfilter",
+            "inputs/A.B.last",
+            "--compress",
+            "none",
+            "--out-dir",
+        ])
+        .arg(&out_sibling)
+        .output()
+        .expect("run sibling bed inference");
+    assert!(
+        run_sibling.status.success(),
+        "sibling bed inference failed: {}",
+        String::from_utf8_lossy(&run_sibling.stderr)
+    );
+    assert_eq!(
+        fs::read_to_string(out_sibling.join("A.B.last.filtered")).unwrap(),
+        expected_filtered
+    );
+
+    // 2) Partial explicit --qbed with inferred --sbed (inputs/B.bed), and explicit --sbed with inferred --qbed.
+    let custom_q = dir.path().join("custom_q.bed");
+    let custom_s = dir.path().join("custom_s.bed");
+    fs::copy(inputs.join("A.bed"), &custom_q).expect("copy custom_q");
+    fs::copy(inputs.join("B.bed"), &custom_s).expect("copy custom_s");
+
+    let out_partial_q = dir.path().join("out_partial_q");
+    let run_q = synten_cmd(dir.path())
+        .args([
+            "blastfilter",
+            "inputs/A.B.last",
+            "--qbed",
+            "custom_q.bed",
+            "--compress",
+            "none",
+            "--out-dir",
+        ])
+        .arg(&out_partial_q)
+        .output()
+        .expect("run explicit --qbed with inferred --sbed");
+    assert!(
+        run_q.status.success(),
+        "explicit --qbed with inferred --sbed failed: {}",
+        String::from_utf8_lossy(&run_q.stderr)
+    );
+    assert_eq!(
+        fs::read_to_string(out_partial_q.join("A.B.last.filtered")).unwrap(),
+        expected_filtered
+    );
+
+    let out_partial_s = dir.path().join("out_partial_s");
+    let run_s = synten_cmd(dir.path())
+        .args([
+            "blastfilter",
+            "inputs/A.B.last",
+            "--sbed",
+            "custom_s.bed",
+            "--compress",
+            "none",
+            "--out-dir",
+        ])
+        .arg(&out_partial_s)
+        .output()
+        .expect("run explicit --sbed with inferred --qbed");
+    assert!(
+        run_s.status.success(),
+        "explicit --sbed with inferred --qbed failed: {}",
+        String::from_utf8_lossy(&run_s.stderr)
+    );
+    assert_eq!(
+        fs::read_to_string(out_partial_s.join("A.B.last.filtered")).unwrap(),
+        expected_filtered
+    );
+}

@@ -111,6 +111,7 @@ pub fn liftover_reader<R: BufRead>(
     sbed: &BedIndex,
     config: &LiftoverConfig,
 ) -> Result<LiftoverResult, IoError> {
+    let sbed = if config.is_self { qbed } else { sbed };
     let mut stats = LiftoverStats {
         input_block_count: anchors.len(),
         input_anchor_count: anchors.iter().map(SyntenyBlock::len).sum(),

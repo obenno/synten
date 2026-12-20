@@ -666,7 +666,7 @@ fn load_beds(
     bed_opts: BedParseOptions,
 ) -> Result<LoadedBeds, CliError> {
     let qbed = BedIndex::from_path(qbed_path, bed_opts)?;
-    let sbed = if is_self && is_self_comparison(qbed_path, sbed_path, false) {
+    let sbed = if is_self {
         None
     } else {
         Some(BedIndex::from_path(sbed_path, bed_opts)?)

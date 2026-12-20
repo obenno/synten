@@ -770,3 +770,85 @@ fn io_parses_and_round_trips_pinned_jcvi_golden_fixtures() {
         );
     }
 }
+
+#[test]
+fn io_reports_read_file_write_file_and_corrupt_compressed_stream_errors() {
+    let dir = tempdir().unwrap();
+
+    // 1) IoError::ReadFile on nonexistent files across entry points.
+    let missing = dir.path().join("does_not_exist.last");
+    assert!(matches!(
+        open_reader(&missing),
+        Err(IoError::ReadFile { path, .. }) if path == missing
+    ));
+    assert!(matches!(
+        BedIndex::from_path(&missing, BedParseOptions::default()),
+        Err(IoError::ReadFile { path, .. }) if path == missing
+    ));
+    assert!(matches!(
+        BlastTabReader::from_path(&missing),
+        Err(IoError::ReadFile { path, .. }) if path == missing
+    ));
+    assert!(matches!(
+        read_anchors(&missing),
+        Err(IoError::ReadFile { path, .. }) if path == missing
+    ));
+
+    // 2) IoError::WriteFile on nonexistent parent directory and directory path target.
+    let bad_parent = dir.path().join("no_such_subdir/out.filtered");
+    assert!(matches!(
+        create_writer(&bad_parent, CompressionCodec::None),
+        Err(IoError::WriteFile { path, .. }) if path == bad_parent
+    ));
+    assert!(matches!(
+        create_writer(dir.path(), CompressionCodec::Zstd),
+        Err(IoError::WriteFile { path, .. }) if path == dir.path()
+    ));
+
+    // 3) Corrupt .zst and .gz streams surface IoError cleanly instead of panicking.
+    let corrupt_zst = dir.path().join("corrupt.last.zst");
+    std::fs::write(
+        &corrupt_zst,
+        [0x28, 0xB5, 0x2F, 0xFD, 0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0x00],
+    )
+    .unwrap();
+    let corrupt_gz = dir.path().join("corrupt.last.gz");
+    std::fs::write(
+        &corrupt_gz,
+        [0x1F, 0x8B, 0x08, 0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0x00],
+    )
+    .unwrap();
+
+    for corrupt_path in [&corrupt_zst, &corrupt_gz] {
+        let blast_err = match BlastTabReader::from_path(corrupt_path) {
+            Ok(mut reader) => reader
+                .next_line()
+                .expect_err("expected error reading corrupt BlastTab stream"),
+            Err(err) => err,
+        };
+        assert!(
+            matches!(blast_err, IoError::Stream { .. } | IoError::ReadFile { .. }),
+            "expected Stream/ReadFile IoError for {}, got {blast_err:?}",
+            corrupt_path.display()
+        );
+
+        let bed_err = BedIndex::from_path(corrupt_path, BedParseOptions::default())
+            .expect_err("expected error reading corrupt BED stream");
+        assert!(
+            matches!(bed_err, IoError::Stream { .. } | IoError::ReadFile { .. }),
+            "expected Stream/ReadFile IoError for BED {}, got {bed_err:?}",
+            corrupt_path.display()
+        );
+
+        let anchor_err =
+            read_anchors(corrupt_path).expect_err("expected error reading corrupt anchors stream");
+        assert!(
+            matches!(
+                anchor_err,
+                IoError::Stream { .. } | IoError::ReadFile { .. }
+            ),
+            "expected Stream/ReadFile IoError for anchors {}, got {anchor_err:?}",
+            corrupt_path.display()
+        );
+    }
+}

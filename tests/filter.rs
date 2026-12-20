@@ -1,6 +1,7 @@
 mod common;
 
 use std::fs;
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 
 use common::{fixtures_dir, read_decoded as read_all_decoded};
@@ -8,7 +9,9 @@ use synten::filter::{
     DEFAULT_SELF_REMOVE, FilterConfig, default_filtered_path, filter_blast_file,
     inverse_output_path, is_self_comparison, normalize_gene_id, self_prefilter_drops_hit,
 };
-use synten::io::{BedIndex, BedParseOptions, BlastTabLine, CompressMode};
+use synten::io::{
+    BedIndex, BedParseOptions, BlastTabLine, CompressMode, CompressionCodec, IoError, create_writer,
+};
 use tempfile::tempdir;
 
 fn test_line<'a>(
@@ -665,6 +668,28 @@ fn path_helpers_build_filtered_and_inverse_paths_consistently() {
         inverse_output_path("S.S.last", None, 95.0),
         PathBuf::from("S.S.last.P95L0.inverse")
     );
+    // Idempotent when base path already ends with matching `.P{int(self_remove)}L0.inverse`.
+    assert_eq!(
+        inverse_output_path("S.S.last.P98L0.inverse", None, 98.0),
+        PathBuf::from("S.S.last.P98L0.inverse")
+    );
+    assert_eq!(
+        inverse_output_path(
+            "data/S.S.last.P98L0.inverse.zst",
+            Some(Path::new("/tmp/out")),
+            98.0
+        ),
+        PathBuf::from("/tmp/out/S.S.last.P98L0.inverse")
+    );
+    assert_eq!(
+        inverse_output_path("S.S.last.P95L0.inverse", None, 95.0),
+        PathBuf::from("S.S.last.P95L0.inverse")
+    );
+    // Different threshold still appends its own suffix.
+    assert_eq!(
+        inverse_output_path("S.S.last.P98L0.inverse", None, 95.0),
+        PathBuf::from("S.S.last.P98L0.inverse.P95L0.inverse")
+    );
 }
 
 #[test]
@@ -840,4 +865,187 @@ fn cross_species_identical_raw_id_dropped_before_best_score_regardless_of_tandem
             "unexpected output for tandem_nmax={tandem_nmax}"
         );
     }
+}
+
+#[test]
+fn filter_blast_file_rejects_overwriting_input_plain_and_zst_without_truncating() {
+    let dir = tempdir().unwrap();
+    let qbed = BedIndex::from_reader(
+        "Chr1\t0\t1000\tA1\n".as_bytes(),
+        "A.bed",
+        BedParseOptions::default(),
+    )
+    .unwrap();
+    let sbed = BedIndex::from_reader(
+        "Chr1\t0\t1000\tB1\n".as_bytes(),
+        "B.bed",
+        BedParseOptions::default(),
+    )
+    .unwrap();
+
+    let raw_payload = "A1\tB1\t95.00\t200\t5\t0\t1\t200\t1\t200\t1e-50\t500\n";
+
+    // 1) Plain input path colliding with plain output path.
+    let plain_path = dir.path().join("A.B.last");
+    fs::write(&plain_path, raw_payload).unwrap();
+    let plain_cfg = FilterConfig {
+        compress: CompressMode::None,
+        ..FilterConfig::default()
+    };
+    let err = filter_blast_file(&plain_path, &qbed, &sbed, &plain_path, &plain_cfg).unwrap_err();
+    match err {
+        IoError::WriteFile { path, source } => {
+            assert_eq!(path, plain_path);
+            assert_eq!(source.kind(), ErrorKind::InvalidInput);
+        }
+        other => panic!("expected WriteFile InvalidInput, got {other:?}"),
+    }
+    assert_eq!(fs::read_to_string(&plain_path).unwrap(), raw_payload);
+
+    // 2) Compressed `.zst` input path colliding with auto-resolved `.zst` output path.
+    let zst_path = dir.path().join("A.B.last.zst");
+    let mut writer = create_writer(&zst_path, CompressionCodec::Zstd).unwrap();
+    writer.write_all(raw_payload.as_bytes()).unwrap();
+    writer.finish().unwrap();
+    let original_zst_bytes = fs::read(&zst_path).unwrap();
+
+    let zst_cfg = FilterConfig {
+        compress: CompressMode::Auto,
+        ..FilterConfig::default()
+    };
+    let err = filter_blast_file(
+        &zst_path,
+        &qbed,
+        &sbed,
+        dir.path().join("A.B.last"),
+        &zst_cfg,
+    )
+    .unwrap_err();
+    match err {
+        IoError::WriteFile { path, source } => {
+            assert_eq!(path, zst_path);
+            assert_eq!(source.kind(), ErrorKind::InvalidInput);
+        }
+        other => panic!("expected WriteFile InvalidInput for .zst collision, got {other:?}"),
+    }
+    assert_eq!(fs::read(&zst_path).unwrap(), original_zst_bytes);
+}
+
+#[test]
+fn filter_blast_file_rejects_filtered_path_colliding_with_compat_inverse_path() {
+    let dir = tempdir().unwrap();
+    let sbed = BedIndex::from_reader(
+        "Chr1\t0\t1000\tS1\nChr1\t2000\t3000\tS2\n".as_bytes(),
+        "S.bed",
+        BedParseOptions::default(),
+    )
+    .unwrap();
+    let blast_path = dir.path().join("S.S.last");
+    let payload = "S1\tS2\t90.00\t200\t20\t0\t1\t200\t1\t200\t1e-40\t400\n";
+    fs::write(&blast_path, payload).unwrap();
+
+    let colliding_out = dir.path().join("S.S.last.P98L0.inverse");
+    let cfg = FilterConfig {
+        is_self: true,
+        jcvi_compat: true,
+        compress: CompressMode::None,
+        ..FilterConfig::default()
+    };
+
+    let err = filter_blast_file(&blast_path, &sbed, &sbed, &colliding_out, &cfg).unwrap_err();
+    match err {
+        IoError::WriteFile { path, source } => {
+            assert_eq!(path, colliding_out);
+            assert_eq!(source.kind(), ErrorKind::InvalidInput);
+        }
+        other => panic!("expected WriteFile InvalidInput on inverse collision, got {other:?}"),
+    }
+    assert!(!colliding_out.exists());
+    assert_eq!(fs::read_to_string(&blast_path).unwrap(), payload);
+}
+
+#[test]
+fn filter_blast_file_does_not_create_output_file_on_parse_error() {
+    let dir = tempdir().unwrap();
+    let qbed = BedIndex::from_reader(
+        "Chr1\t0\t1000\tA1\n".as_bytes(),
+        "A.bed",
+        BedParseOptions::default(),
+    )
+    .unwrap();
+    let sbed = BedIndex::from_reader(
+        "Chr1\t0\t1000\tB1\n".as_bytes(),
+        "B.bed",
+        BedParseOptions::default(),
+    )
+    .unwrap();
+
+    let bad_blast = dir.path().join("A.B.last");
+    fs::write(
+        &bad_blast,
+        concat!(
+            "A1\tB1\t95.00\t200\t5\t0\t1\t200\t1\t200\t1e-50\t500\n",
+            "malformed_row_with_too_few_columns\n",
+        ),
+    )
+    .unwrap();
+
+    for (compress, out_base, expected_out) in [
+        (CompressMode::None, "plain.filtered", "plain.filtered"),
+        (CompressMode::Auto, "auto.filtered", "auto.filtered.zst"),
+    ] {
+        let cfg = FilterConfig {
+            compress,
+            ..FilterConfig::default()
+        };
+        let err = filter_blast_file(&bad_blast, &qbed, &sbed, dir.path().join(out_base), &cfg)
+            .unwrap_err();
+        assert!(
+            matches!(err, IoError::MalformedBlastTab { line: 2, .. }),
+            "expected MalformedBlastTab at line 2, got {err:?}"
+        );
+        assert!(
+            !dir.path().join(expected_out).exists(),
+            "failed filter_blast_file must not leave behind {expected_out}"
+        );
+    }
+}
+
+#[test]
+fn filter_blast_file_skips_inverse_write_when_input_is_already_inverse_file() {
+    let fx = fixtures_dir().join("self_small");
+    let sbed = BedIndex::from_path(fx.join("S.bed"), BedParseOptions::default()).unwrap();
+    let dir = tempdir().unwrap();
+
+    let inv_input = dir.path().join("S.S.last.P98L0.inverse");
+    let original_inverse = fs::read_to_string(fx.join("S.S.last.P98L0.inverse")).unwrap();
+    fs::write(&inv_input, &original_inverse).unwrap();
+
+    let cfg = FilterConfig {
+        is_self: true,
+        jcvi_compat: true,
+        compress: CompressMode::None,
+        ..FilterConfig::default()
+    };
+    let out = filter_blast_file(
+        &inv_input,
+        &sbed,
+        &sbed,
+        dir.path().join("S.S.last.P98L0.inverse.filtered"),
+        &cfg,
+    )
+    .unwrap();
+
+    assert_eq!(out.inverse_path, None);
+    assert!(
+        !dir.path()
+            .join("S.S.last.P98L0.inverse.P98L0.inverse")
+            .exists(),
+        "must not emit double-suffixed .P98L0.inverse.P98L0.inverse"
+    );
+    assert_eq!(fs::read_to_string(&inv_input).unwrap(), original_inverse);
+    assert_eq!(
+        fs::read_to_string(&out.filtered_path).unwrap(),
+        fs::read_to_string(fx.join("S.S.last.P98L0.inverse.filtered")).unwrap()
+    );
 }

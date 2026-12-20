@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 use crate::io::{
     ArtifactKind, BedIndex, BlastTabLine, BlastTabReader, CompressMode, CompressionCodec, GeneRank,
-    IoError, create_writer, create_writer_for_mode, read_anchors, strip_compression_ext,
+    IoError, create_writer, read_anchors, resolve_output_path, strip_compression_ext,
 };
 
 /// Default minimum C-score ratio (`score / max(best_q, best_s) > cscore`).
@@ -152,14 +152,24 @@ fn rebase_to_out_dir(blast_path: impl AsRef<Path>, out_dir: Option<&Path>) -> Pa
 }
 
 /// Builds the `--jcvi-compat` self pre-filter output path (`<blast>.P{int(self_remove)}L0.inverse`).
+///
+/// Idempotent: if the compression-stripped base filename already ends with
+/// `.P{int(self_remove)}L0.inverse`, returns that path unchanged.
 pub fn inverse_output_path(
     blast_path: impl AsRef<Path>,
     out_dir: Option<&Path>,
     self_remove: f64,
 ) -> PathBuf {
     let base = rebase_to_out_dir(blast_path, out_dir);
+    let suffix = format!(".P{}L0.inverse", self_remove as i64);
+    if base
+        .file_name()
+        .is_some_and(|name| name.as_encoded_bytes().ends_with(suffix.as_bytes()))
+    {
+        return base;
+    }
     let mut os: OsString = base.into_os_string();
-    os.push(format!(".P{}L0.inverse", self_remove as i64));
+    os.push(suffix);
     PathBuf::from(os)
 }
 
@@ -421,45 +431,70 @@ pub fn filter_blast_file(
     let output_base_path = output_base_path.as_ref();
     let effective_sbed = if config.is_self { qbed } else { sbed };
 
+    let filtered_codec = config.compress.resolve_for(ArtifactKind::BulkyAlignment);
+    let filtered_path = resolve_output_path(output_base_path, filtered_codec);
+
+    if paths_match(blast_path, &filtered_path) {
+        return Err(IoError::WriteFile {
+            path: filtered_path,
+            source: std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "filtered output path must not match the input BlastTab file",
+            ),
+        });
+    }
+
+    let inv_target_path = if config.is_self && config.jcvi_compat {
+        let out_dir = output_base_path.parent();
+        let inv_path = inverse_output_path(blast_path, out_dir, config.self_remove);
+        if paths_match(&filtered_path, &inv_path) {
+            return Err(IoError::WriteFile {
+                path: filtered_path,
+                source: std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "filtered output path must not match the --jcvi-compat inverse output path",
+                ),
+            });
+        }
+        (!paths_match(blast_path, &inv_path)).then_some(inv_path)
+    } else {
+        None
+    };
+
     let excluded_pairs = match &config.exclude_anchors {
         Some(path) => load_excluded_pairs(path, qbed, effective_sbed)?,
         None => HashSet::new(),
     };
 
-    let (filtered_path, mut filtered_writer) = create_writer_for_mode(
-        output_base_path,
-        ArtifactKind::BulkyAlignment,
-        config.compress,
-    )?;
-
-    let mut inverse_writer_state = if config.is_self && config.jcvi_compat {
-        let out_dir = output_base_path.parent();
-        let inv_path = inverse_output_path(blast_path, out_dir, config.self_remove);
-        if paths_match(blast_path, &inv_path) {
-            None
-        } else {
+    let mut inverse_writer_state = match inv_target_path {
+        Some(inv_path) => {
             let writer = create_writer(&inv_path, CompressionCodec::None)?;
             Some((inv_path, writer))
         }
-    } else {
-        None
+        None => None,
     };
 
-    let stats = {
+    let (candidates, stats) = {
         let inv_ref: Option<&mut dyn Write> = inverse_writer_state
             .as_mut()
             .map(|(_, writer)| writer as &mut dyn Write);
-        filter_blast_replay(
+        filter_blast_candidates(
             || BlastTabReader::from_path(blast_path),
             qbed,
             effective_sbed,
             &excluded_pairs,
             config,
-            &mut filtered_writer,
             inv_ref,
         )?
     };
 
+    let mut filtered_writer = create_writer(&filtered_path, filtered_codec)?;
+    write_filtered_candidates(&candidates, qbed, effective_sbed, &mut filtered_writer).map_err(
+        |source| IoError::WriteFile {
+            path: filtered_path.clone(),
+            source,
+        },
+    )?;
     filtered_writer
         .finish()
         .map_err(|source| IoError::WriteFile {
@@ -487,18 +522,62 @@ pub fn filter_blast_file(
 
 /// Core 2-pass `blastfilter` implementation over any replayable [`BlastTabReader`] stream.
 pub fn filter_blast_replay<R, F, W>(
-    mut open_blast: F,
+    open_blast: F,
     qbed: &BedIndex,
     sbed: &BedIndex,
     excluded_pairs: &HashSet<(GeneRank, GeneRank)>,
     config: &FilterConfig,
     filtered_writer: &mut W,
-    mut inverse_writer: Option<&mut dyn Write>,
+    inverse_writer: Option<&mut dyn Write>,
 ) -> Result<FilterStats, IoError>
 where
     R: BufRead,
     F: FnMut() -> Result<BlastTabReader<R>, IoError>,
     W: Write,
+{
+    let sbed = if config.is_self { qbed } else { sbed };
+    let (candidates, stats) = filter_blast_candidates(
+        open_blast,
+        qbed,
+        sbed,
+        excluded_pairs,
+        config,
+        inverse_writer,
+    )?;
+    write_filtered_candidates(&candidates, qbed, sbed, filtered_writer).map_err(|source| {
+        IoError::Stream {
+            source_name: "filtered output".to_string(),
+            source,
+        }
+    })?;
+    Ok(stats)
+}
+
+fn write_filtered_candidates<W: Write>(
+    candidates: &[CandidateHit],
+    qbed: &BedIndex,
+    sbed: &BedIndex,
+    filtered_writer: &mut W,
+) -> std::io::Result<()> {
+    for hit in candidates {
+        let q_id = &qbed.by_rank(hit.qi).expect("valid q rank").gene_id;
+        let s_id = &sbed.by_rank(hit.si).expect("valid s rank").gene_id;
+        writeln!(filtered_writer, "{q_id}\t{s_id}\t{}", hit.raw_tail)?;
+    }
+    Ok(())
+}
+
+fn filter_blast_candidates<R, F>(
+    mut open_blast: F,
+    qbed: &BedIndex,
+    sbed: &BedIndex,
+    excluded_pairs: &HashSet<(GeneRank, GeneRank)>,
+    config: &FilterConfig,
+    mut inverse_writer: Option<&mut dyn Write>,
+) -> Result<(Vec<CandidateHit>, FilterStats), IoError>
+where
+    R: BufRead,
+    F: FnMut() -> Result<BlastTabReader<R>, IoError>,
 {
     let sbed = if config.is_self { qbed } else { sbed };
     let mut stats = FilterStats::default();
@@ -626,18 +705,7 @@ where
         stats.tandem_clusters_s = cs;
     }
 
-    // Emit 12-column `.filtered` rows.
-    for hit in &candidates {
-        let q_id = &qbed.by_rank(hit.qi).expect("valid q rank").gene_id;
-        let s_id = &sbed.by_rank(hit.si).expect("valid s rank").gene_id;
-        writeln!(filtered_writer, "{q_id}\t{s_id}\t{}", hit.raw_tail).map_err(|source| {
-            IoError::Stream {
-                source_name: "filtered output".to_string(),
-                source,
-            }
-        })?;
-    }
     stats.filtered_hits = candidates.len();
 
-    Ok(stats)
+    Ok((candidates, stats))
 }

@@ -207,6 +207,7 @@ fn scan_reader_core<R: BufRead>(
     sbed: &BedIndex,
     config: &ScanConfig,
 ) -> Result<ScanResult, ScanError> {
+    let sbed = if config.is_self { qbed } else { sbed };
     let mut stats = ScanStats::default();
     let mut seen_pairs: HashSet<(GeneRank, GeneRank)> = HashSet::new();
     let mut by_chr_pair: BTreeMap<(String, String), Vec<ScanPoint>> = BTreeMap::new();

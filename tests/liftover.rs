@@ -517,6 +517,155 @@ fn self_comparison_applies_inline_prefilter_fold_and_diag40_boundaries() {
 }
 
 #[test]
+fn self_comparison_uses_qbed_rank_space_even_when_sbed_is_smaller_and_distinct() {
+    let q_lines: Vec<String> = (0..70)
+        .map(|i| format!("Chr1\t{}\t{}\tS1g{i:03}\t0\t+", i * 1000, i * 1000 + 500))
+        .collect();
+    let qbed = bed_from_lines(&q_lines.iter().map(String::as_str).collect::<Vec<_>>());
+    // Distinct and much smaller sbed: would panic on out-of-bounds rank or drop anchors/corrupt IDs
+    // if `liftover_reader` did not bind `sbed = qbed` when `is_self` is true.
+    let smaller_distinct_sbed =
+        bed_from_lines(&["ChrX\t0\t100\tOther0\t0\t+", "ChrX\t200\t300\tOther1\t0\t+"]);
+
+    let anchors = vec![SyntenyBlock::new(vec![Anchor {
+        query: "S1g010".into(),
+        subject: "S1g050".into(),
+        score: AnchorScore::scanned(999),
+    }])];
+    let hits = [
+        ("S1g010", "S1g050", 92.0, 1e-50, 500.0),
+        ("S1g051", "S1g011", 91.0, 1e-45, 420.0), // reversed -> folded to (11, 51) and rescued
+    ];
+
+    let cfg = LiftoverConfig {
+        is_self: true,
+        ..LiftoverConfig::default()
+    };
+    let res = liftover_reader(
+        blast_reader(&hits),
+        &anchors,
+        &qbed,
+        &smaller_distinct_sbed,
+        &cfg,
+    )
+    .expect("self liftover must use qbed rank space without panicking");
+
+    assert_eq!(res.blocks.len(), 1);
+    let rows: Vec<(&str, &str, AnchorScore)> = res.blocks[0]
+        .anchors
+        .iter()
+        .map(|a| (a.query.as_str(), a.subject.as_str(), a.score))
+        .collect();
+    assert_eq!(
+        rows,
+        vec![
+            ("S1g010", "S1g050", AnchorScore::scanned(500)),
+            ("S1g011", "S1g051", AnchorScore::lifted(420)),
+        ]
+    );
+    assert_eq!(res.stats.lifted_anchor_count, 1);
+    assert_eq!(res.stats.scores_updated, 1);
+}
+
+#[test]
+fn handles_input_anchors_absent_from_bed_for_partial_drop_and_all_missing_early_return() {
+    let qbed = bed_from_lines(&[
+        "Chr1\t1000\t2000\tAq00\t0\t+",
+        "Chr1\t3000\t4000\tAq01\t0\t+",
+    ]);
+    let sbed = bed_from_lines(&[
+        "Chr1\t1000\t2000\tBs00\t0\t+",
+        "Chr1\t3000\t4000\tBs01\t0\t+",
+    ]);
+    let hits = [
+        ("Aq00", "Bs00", 95.0, 1e-60, 500.0),
+        ("Aq01", "Bs01", 92.0, 1e-50, 410.0),
+    ];
+
+    // 1) Partial drop: valid anchor is synced & rescues neighbor; BED-missing anchor is dropped.
+    let partial_anchors = vec![SyntenyBlock::new(vec![
+        Anchor {
+            query: "Aq00".into(),
+            subject: "Bs00".into(),
+            score: AnchorScore::scanned(999),
+        },
+        Anchor {
+            query: "MISSING_Q".into(),
+            subject: "Bs01".into(),
+            score: AnchorScore::scanned(600),
+        },
+    ])];
+    let partial_res = liftover_reader(
+        blast_reader(&hits),
+        &partial_anchors,
+        &qbed,
+        &sbed,
+        &LiftoverConfig::default(),
+    )
+    .expect("partial missing BED anchor liftover succeeds");
+
+    assert_eq!(partial_res.blocks.len(), 1);
+    let rows: Vec<(&str, &str, AnchorScore)> = partial_res.blocks[0]
+        .anchors
+        .iter()
+        .map(|a| (a.query.as_str(), a.subject.as_str(), a.score))
+        .collect();
+    assert_eq!(
+        rows,
+        vec![
+            ("Aq00", "Bs00", AnchorScore::scanned(500)),
+            ("Aq01", "Bs01", AnchorScore::lifted(410)),
+        ]
+    );
+    assert_eq!(partial_res.stats.input_block_count, 1);
+    assert_eq!(partial_res.stats.input_anchor_count, 2);
+    assert_eq!(partial_res.stats.lifted_anchor_count, 1);
+    assert_eq!(partial_res.stats.existing_anchors_dropped, 1);
+    assert_eq!(partial_res.stats.empty_blocks_dropped, 0);
+    assert_eq!(partial_res.stats.scores_updated, 1);
+    assert_eq!(partial_res.stats.output_block_count, 1);
+    assert_eq!(partial_res.stats.output_anchor_count, 2);
+
+    // 2) All input anchors missing from BED: early return with accurate drop counts and 0 hits read.
+    let all_missing_anchors = vec![
+        SyntenyBlock::new(vec![
+            Anchor {
+                query: "MISSING_Q1".into(),
+                subject: "Bs00".into(),
+                score: AnchorScore::scanned(500),
+            },
+            Anchor {
+                query: "Aq00".into(),
+                subject: "MISSING_S1".into(),
+                score: AnchorScore::scanned(510),
+            },
+        ]),
+        SyntenyBlock::new(vec![Anchor {
+            query: "MISSING_Q2".into(),
+            subject: "MISSING_S2".into(),
+            score: AnchorScore::scanned(520),
+        }]),
+    ];
+    let all_missing_res = liftover_reader(
+        blast_reader(&hits),
+        &all_missing_anchors,
+        &qbed,
+        &sbed,
+        &LiftoverConfig::default(),
+    )
+    .expect("all-missing BED anchor liftover succeeds");
+
+    assert!(all_missing_res.blocks.is_empty());
+    assert_eq!(all_missing_res.stats.input_block_count, 2);
+    assert_eq!(all_missing_res.stats.input_anchor_count, 3);
+    assert_eq!(all_missing_res.stats.existing_anchors_dropped, 3);
+    assert_eq!(all_missing_res.stats.empty_blocks_dropped, 2);
+    assert_eq!(all_missing_res.stats.output_block_count, 0);
+    assert_eq!(all_missing_res.stats.output_anchor_count, 0);
+    assert_eq!(all_missing_res.stats.total_hits_read, 0);
+}
+
+#[test]
 fn golden_parity_cross_small_lifted_anchors_plain_zst_and_gz() {
     for blast_file in ["A.B.last", "A.B.last.zst", "A.B.last.gz"] {
         assert_golden_liftover_parity(
