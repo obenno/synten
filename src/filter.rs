@@ -1,1 +1,642 @@
 //! ID normalization, self-comparison pre-filter, 2-pass C-score filter, best-HSP deduplication, and tandem collapse.
+
+use std::collections::HashSet;
+use std::ffi::OsString;
+use std::io::{BufRead, Write};
+use std::path::{Path, PathBuf};
+
+use crate::io::{
+    ArtifactKind, BedIndex, BlastTabReader, CompressMode, CompressionCodec, GeneRank, IoError,
+    create_writer, create_writer_for_mode, read_anchors, strip_compression_ext,
+};
+
+/// Default minimum C-score ratio (`score / max(best_q, best_s) > cscore`).
+pub const DEFAULT_CSCORE: f64 = 0.7;
+
+/// Default maximum same-chromosome rank distance for tandem collapse (`<= tandem_nmax`).
+pub const DEFAULT_TANDEM_NMAX: usize = 10;
+
+/// Strict E-value ceiling for hits that participate in tandem cluster discovery (`evalue < 1e-10`).
+pub const TANDEM_MAX_EVALUE: f64 = 1e-10;
+
+/// Default percent-identity ceiling for inline self-comparison pre-filtering (`pctid >= self_remove`).
+pub const DEFAULT_SELF_REMOVE: f64 = 98.0;
+
+/// Inclusive E-value ceiling for inline self-comparison pre-filtering (`evalue <= 0.01`).
+pub const SELF_PREFILTER_MAX_EVALUE: f64 = 0.01;
+
+const MAX_MISSING_ID_EXAMPLES: usize = 5;
+
+/// Configuration for the `blastfilter` stage.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FilterConfig {
+    /// Strict minimum C-score ratio (`score / max(best_q, best_s) > cscore`). Default: `0.7`.
+    pub cscore: f64,
+    /// Maximum same-chromosome rank distance for tandem collapse (`<= tandem_nmax`).
+    /// Setting `0` disables tandem collapse. Default: `10`.
+    pub tandem_nmax: usize,
+    /// Whether this is a **Self Comparison** (raw self-hit drop, inline self pre-filter,
+    /// upper-triangle `qi <= si` folding, and merged query/subject tandem clusters).
+    pub is_self: bool,
+    /// Percent-identity threshold for inline self pre-filtering (`pctid >= self_remove && evalue <= 0.01`).
+    /// Default: `98.0`.
+    pub self_remove: f64,
+    /// Preserve raw gene IDs without stripping `|...` or single-character `.N` suffixes.
+    pub no_strip_names: bool,
+    /// Compression policy for the emitted `.filtered` table (`auto` defaults to `zstd`).
+    pub compress: CompressMode,
+    /// Emit `<blast>.P{int(self_remove)}L0.inverse` during **Self Comparison** for JCVI parity.
+    pub jcvi_compat: bool,
+    /// Optional `.anchors` file whose gene pairs are excluded symmetrically before Pass 1 maxima.
+    pub exclude_anchors: Option<PathBuf>,
+}
+
+impl Default for FilterConfig {
+    fn default() -> Self {
+        Self {
+            cscore: DEFAULT_CSCORE,
+            tandem_nmax: DEFAULT_TANDEM_NMAX,
+            is_self: false,
+            self_remove: DEFAULT_SELF_REMOVE,
+            no_strip_names: false,
+            compress: CompressMode::Auto,
+            jcvi_compat: false,
+            exclude_anchors: None,
+        }
+    }
+}
+
+/// Summary counters and diagnostics returned by [`filter_blast_replay`] and [`filter_blast_file`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FilterStats {
+    pub raw_hits: usize,
+    pub self_prefiltered_hits: usize,
+    pub missing_bed_hits: usize,
+    pub missing_id_examples: Vec<String>,
+    pub excluded_hits: usize,
+    pub cscore_passed_hits: usize,
+    pub deduped_hits: usize,
+    pub tandem_clusters_q: usize,
+    pub tandem_clusters_s: usize,
+    pub filtered_hits: usize,
+}
+
+/// Concrete paths and statistics emitted by [`filter_blast_file`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FilterOutput {
+    pub filtered_path: PathBuf,
+    pub inverse_path: Option<PathBuf>,
+    pub stats: FilterStats,
+}
+
+/// Normalizes a raw `BlastTab` gene identifier following JCVI's `gene_name()` rules.
+///
+/// When `strip_names` is `false` (`--no_strip_names`), returns `raw` verbatim.
+/// Otherwise:
+/// 1. Truncates at the first `|`.
+/// 2. Unless the truncated ID starts with `"ev"`, splits on the last `.` and strips the
+///    suffix if and only if its length is 1 character (`.1` stripped, `.10` preserved).
+#[inline]
+pub fn normalize_gene_id(raw: &str, strip_names: bool) -> &str {
+    if !strip_names {
+        return raw;
+    }
+    let trimmed = raw.split('|').next().unwrap_or(raw);
+    if trimmed.starts_with("ev") {
+        return trimmed;
+    }
+    if let Some((prefix, suffix)) = trimmed.rsplit_once('.')
+        && suffix.chars().count() == 1
+    {
+        return prefix;
+    }
+    trimmed
+}
+
+/// Detects whether a comparison is a **Self Comparison** from an explicit `--self` flag or
+/// matching canonicalized BED paths.
+pub fn is_self_comparison(qbed_path: &Path, sbed_path: &Path, explicit_self: bool) -> bool {
+    if explicit_self {
+        return true;
+    }
+    match (
+        std::fs::canonicalize(qbed_path),
+        std::fs::canonicalize(sbed_path),
+    ) {
+        (Ok(q), Ok(s)) => q == s,
+        _ => qbed_path == sbed_path,
+    }
+}
+
+/// Returns `true` if a raw hit must be dropped by the inline **Self Comparison** pre-filter
+/// (equivalent to JCVI `blast filter --hitlen=0 --pctid=<self_remove> --inverse --noself`).
+///
+/// Checked *before* ID normalization:
+/// - Drops identical raw identifiers (`raw_query == raw_subject`).
+/// - Drops hits with `pctid >= self_remove && evalue <= 0.01 && score >= 0.0`.
+#[inline]
+pub fn self_prefilter_drops_hit(
+    raw_query: &str,
+    raw_subject: &str,
+    pctid: f64,
+    evalue: f64,
+    score: f64,
+    self_remove: f64,
+) -> bool {
+    raw_query == raw_subject
+        || (pctid >= self_remove && evalue <= SELF_PREFILTER_MAX_EVALUE && score >= 0.0)
+}
+
+/// Builds the `--jcvi-compat` self pre-filter output path (`<blast>.P{int(self_remove)}L0.inverse`).
+pub fn inverse_output_path(
+    blast_path: impl AsRef<Path>,
+    out_dir: Option<&Path>,
+    self_remove: f64,
+) -> PathBuf {
+    let stripped = strip_compression_ext(blast_path);
+    let base = match out_dir {
+        Some(dir) => match stripped.file_name() {
+            Some(name) => dir.join(name),
+            None => stripped,
+        },
+        None => stripped,
+    };
+    let mut os: OsString = base.into_os_string();
+    os.push(format!(".P{}L0.inverse", self_remove as i64));
+    PathBuf::from(os)
+}
+
+/// Builds the default uncompressed base path (`<blast>.filtered`) for `blastfilter`.
+pub fn default_filtered_path(blast_path: impl AsRef<Path>, out_dir: Option<&Path>) -> PathBuf {
+    let stripped = strip_compression_ext(blast_path);
+    let base = match out_dir {
+        Some(dir) => match stripped.file_name() {
+            Some(name) => dir.join(name),
+            None => stripped,
+        },
+        None => stripped,
+    };
+    let mut os: OsString = base.into_os_string();
+    os.push(".filtered");
+    PathBuf::from(os)
+}
+
+/// Loads an optional `--exclude` `.anchors` file into a symmetric set of `(GeneRank, GeneRank)` pairs
+/// ready for O(1) lookup prior to Pass 1 C-score maxima.
+pub fn load_excluded_pairs(
+    path: impl AsRef<Path>,
+    qbed: &BedIndex,
+    sbed: &BedIndex,
+) -> Result<HashSet<(GeneRank, GeneRank)>, IoError> {
+    let blocks = read_anchors(path)?;
+    let mut excluded = HashSet::new();
+    for block in blocks {
+        for anchor in block.anchors {
+            if let (Some(qi), Some(si)) =
+                (qbed.rank_of(&anchor.query), sbed.rank_of(&anchor.subject))
+            {
+                excluded.insert((qi, si));
+            }
+            if let (Some(qi), Some(si)) =
+                (qbed.rank_of(&anchor.subject), sbed.rank_of(&anchor.query))
+            {
+                excluded.insert((qi, si));
+            }
+        }
+    }
+    Ok(excluded)
+}
+
+#[derive(Debug, Clone)]
+struct CandidateHit {
+    qi: GeneRank,
+    si: GeneRank,
+    evalue: f64,
+    score: f64,
+    raw_tail: String,
+}
+
+struct UnionFind {
+    parent: Vec<u32>,
+}
+
+impl UnionFind {
+    fn new(len: usize) -> Self {
+        Self {
+            parent: (0..len as u32).collect(),
+        }
+    }
+
+    fn find(&mut self, mut x: usize) -> usize {
+        while self.parent[x] as usize != x {
+            let p = self.parent[x] as usize;
+            self.parent[x] = self.parent[p];
+            x = p;
+        }
+        x
+    }
+
+    fn union(&mut self, a: usize, b: usize) {
+        let ra = self.find(a);
+        let rb = self.find(b);
+        if ra != rb {
+            if ra < rb {
+                self.parent[rb] = ra as u32;
+            } else {
+                self.parent[ra] = rb as u32;
+            }
+        }
+    }
+}
+
+fn group_tandem_side(
+    mut partner_gene_pairs: Vec<(GeneRank, GeneRank)>,
+    bed: &BedIndex,
+    tandem_nmax: usize,
+    uf: &mut UnionFind,
+) {
+    partner_gene_pairs.sort_unstable();
+    for pair in partner_gene_pairs.windows(2) {
+        let (p0, g0) = pair[0];
+        let (p1, g1) = pair[1];
+        if p0 != p1 {
+            continue;
+        }
+        if (g1.as_u32() - g0.as_u32()) as usize > tandem_nmax {
+            continue;
+        }
+        let seq0 = &bed.by_rank(g0).expect("valid rank").seqid;
+        let seq1 = &bed.by_rank(g1).expect("valid rank").seqid;
+        if seq0 == seq1 {
+            uf.union(g0.as_usize(), g1.as_usize());
+        }
+    }
+}
+
+fn elect_representatives(uf: &mut UnionFind, bed: &BedIndex) -> (Vec<GeneRank>, usize) {
+    let n = bed.len();
+    let mut best_for_root: Vec<GeneRank> = (0..n as u32).map(GeneRank).collect();
+    let mut cluster_size = vec![0usize; n];
+
+    for i in 0..n {
+        let root = uf.find(i);
+        cluster_size[root] += 1;
+        let current_best = best_for_root[root];
+        let cand_rank = GeneRank(i as u32);
+        if current_best == cand_rank {
+            continue;
+        }
+        let cur_gene = bed.by_rank(current_best).expect("valid rank");
+        let cand_gene = bed.by_rank(cand_rank).expect("valid rank");
+        if cand_gene.span() > cur_gene.span()
+            || (cand_gene.span() == cur_gene.span() && cand_gene.gene_id < cur_gene.gene_id)
+        {
+            best_for_root[root] = cand_rank;
+        }
+    }
+
+    let mut rep = Vec::with_capacity(n);
+    for i in 0..n {
+        let root = uf.find(i);
+        rep.push(best_for_root[root]);
+    }
+    let multi_clusters = cluster_size.iter().filter(|&&sz| sz >= 2).count();
+    (rep, multi_clusters)
+}
+
+fn collapse_tandems(
+    candidates: &mut Vec<CandidateHit>,
+    qbed: &BedIndex,
+    sbed: &BedIndex,
+    tandem_nmax: usize,
+    is_self: bool,
+) -> (usize, usize) {
+    let mut by_subject: Vec<(GeneRank, GeneRank)> = Vec::new();
+    let mut by_query: Vec<(GeneRank, GeneRank)> = Vec::new();
+
+    for hit in candidates.iter() {
+        if hit.evalue < TANDEM_MAX_EVALUE {
+            by_subject.push((hit.si, hit.qi));
+            by_query.push((hit.qi, hit.si));
+        }
+    }
+
+    let (q_rep, s_rep, clusters_q, clusters_s) = if is_self {
+        debug_assert_eq!(qbed.len(), sbed.len());
+        let mut uf = UnionFind::new(qbed.len());
+        group_tandem_side(by_subject, qbed, tandem_nmax, &mut uf);
+        group_tandem_side(by_query, sbed, tandem_nmax, &mut uf);
+        let (rep, n_clusters) = elect_representatives(&mut uf, qbed);
+        (rep.clone(), rep, n_clusters, n_clusters)
+    } else {
+        let mut q_uf = UnionFind::new(qbed.len());
+        let mut s_uf = UnionFind::new(sbed.len());
+        group_tandem_side(by_subject, qbed, tandem_nmax, &mut q_uf);
+        group_tandem_side(by_query, sbed, tandem_nmax, &mut s_uf);
+        let (q_rep, nq) = elect_representatives(&mut q_uf, qbed);
+        let (s_rep, ns) = elect_representatives(&mut s_uf, sbed);
+        (q_rep, s_rep, nq, ns)
+    };
+
+    candidates.retain_mut(|hit| {
+        hit.qi = q_rep[hit.qi.as_usize()];
+        hit.si = s_rep[hit.si.as_usize()];
+        let q_id = &qbed.by_rank(hit.qi).expect("valid q rank").gene_id;
+        let s_id = &sbed.by_rank(hit.si).expect("valid s rank").gene_id;
+        q_id != s_id
+    });
+
+    candidates.sort_by(|a, b| b.score.total_cmp(&a.score));
+    let mut seen_pairs: HashSet<(GeneRank, GeneRank)> = HashSet::with_capacity(candidates.len());
+    candidates.retain(|hit| seen_pairs.insert((hit.qi, hit.si)));
+
+    (clusters_q, clusters_s)
+}
+
+fn record_missing_example(examples: &mut Vec<String>, gene_id: &str) {
+    if examples.len() < MAX_MISSING_ID_EXAMPLES && !examples.iter().any(|seen| seen == gene_id) {
+        examples.push(gene_id.to_string());
+    }
+}
+
+/// Runs the 2-pass disk-spooled `blastfilter` algorithm over a file path on disk.
+///
+/// Re-opens `blast_path` (supporting plain, `.zst`, and `.gz` inputs transparently) for Pass 1
+/// and Pass 2 without buffering all raw hits in RAM.
+pub fn filter_blast_file(
+    blast_path: impl AsRef<Path>,
+    qbed: &BedIndex,
+    sbed: &BedIndex,
+    output_base_path: impl AsRef<Path>,
+    config: &FilterConfig,
+) -> Result<FilterOutput, IoError> {
+    let blast_path = blast_path.as_ref();
+    let output_base_path = output_base_path.as_ref();
+    let effective_sbed = if config.is_self { qbed } else { sbed };
+
+    let excluded_pairs = match &config.exclude_anchors {
+        Some(path) => load_excluded_pairs(path, qbed, effective_sbed)?,
+        None => HashSet::new(),
+    };
+
+    let (filtered_path, mut filtered_writer) = create_writer_for_mode(
+        output_base_path,
+        ArtifactKind::BulkyAlignment,
+        config.compress,
+    )?;
+
+    let mut inverse_writer_state = if config.is_self && config.jcvi_compat {
+        let out_dir = output_base_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty());
+        let inv_path = inverse_output_path(blast_path, out_dir, config.self_remove);
+        let same_as_input = match (
+            std::fs::canonicalize(blast_path),
+            std::fs::canonicalize(&inv_path),
+        ) {
+            (Ok(a), Ok(b)) => a == b,
+            _ => blast_path == inv_path,
+        };
+        if same_as_input {
+            None
+        } else {
+            let writer = create_writer(&inv_path, CompressionCodec::None)?;
+            Some((inv_path, writer))
+        }
+    } else {
+        None
+    };
+
+    let stats = {
+        let inv_ref: Option<&mut dyn Write> = inverse_writer_state
+            .as_mut()
+            .map(|(_, writer)| writer as &mut dyn Write);
+        filter_blast_replay(
+            || BlastTabReader::from_path(blast_path),
+            qbed,
+            effective_sbed,
+            &excluded_pairs,
+            config,
+            &mut filtered_writer,
+            inv_ref,
+        )?
+    };
+
+    filtered_writer
+        .finish()
+        .map_err(|source| IoError::WriteFile {
+            path: filtered_path.clone(),
+            source,
+        })?;
+
+    let inverse_path = match inverse_writer_state {
+        Some((inv_path, inv_writer)) => {
+            inv_writer.finish().map_err(|source| IoError::WriteFile {
+                path: inv_path.clone(),
+                source,
+            })?;
+            Some(inv_path)
+        }
+        None => None,
+    };
+
+    Ok(FilterOutput {
+        filtered_path,
+        inverse_path,
+        stats,
+    })
+}
+
+/// Core 2-pass `blastfilter` implementation over any replayable [`BlastTabReader`] stream.
+pub fn filter_blast_replay<R, F, W>(
+    mut open_blast: F,
+    qbed: &BedIndex,
+    sbed: &BedIndex,
+    excluded_pairs: &HashSet<(GeneRank, GeneRank)>,
+    config: &FilterConfig,
+    filtered_writer: &mut W,
+    mut inverse_writer: Option<&mut dyn Write>,
+) -> Result<FilterStats, IoError>
+where
+    R: BufRead,
+    F: FnMut() -> Result<BlastTabReader<R>, IoError>,
+    W: Write,
+{
+    let sbed = if config.is_self { qbed } else { sbed };
+    let strip_names = !config.no_strip_names;
+    let mut stats = FilterStats::default();
+    let mut best_q = vec![0.0_f64; qbed.len()];
+    let mut best_s = vec![0.0_f64; sbed.len()];
+
+    // Pass 1: inline self pre-filter (with optional --jcvi-compat inverse emission),
+    // ID normalization, BED lookup, self-folding, --exclude, and shared best_score maxima.
+    {
+        let mut reader = open_blast()?;
+        let source_name = reader.source_name().to_string();
+        while let Some(line) = reader.next_line()? {
+            stats.raw_hits += 1;
+
+            if config.is_self {
+                if self_prefilter_drops_hit(
+                    line.query,
+                    line.subject,
+                    line.pctid,
+                    line.evalue,
+                    line.score,
+                    config.self_remove,
+                ) {
+                    stats.self_prefiltered_hits += 1;
+                    continue;
+                }
+                if let Some(mut inv) = inverse_writer.as_deref_mut() {
+                    line.write_raw(&mut inv).map_err(|source| IoError::Stream {
+                        source_name: source_name.clone(),
+                        source,
+                    })?;
+                }
+            }
+
+            let norm_q = normalize_gene_id(line.query, strip_names);
+            let norm_s = normalize_gene_id(line.subject, strip_names);
+
+            let q_rank = qbed.rank_of(norm_q);
+            let s_rank = sbed.rank_of(norm_s);
+            let (Some(mut qi), Some(mut si)) = (q_rank, s_rank) else {
+                stats.missing_bed_hits += 1;
+                if q_rank.is_none() {
+                    record_missing_example(&mut stats.missing_id_examples, norm_q);
+                }
+                if s_rank.is_none() {
+                    record_missing_example(&mut stats.missing_id_examples, norm_s);
+                }
+                continue;
+            };
+
+            if config.is_self && qi > si {
+                std::mem::swap(&mut qi, &mut si);
+            }
+
+            if excluded_pairs.contains(&(qi, si)) {
+                stats.excluded_hits += 1;
+                continue;
+            }
+
+            let q_idx = qi.as_usize();
+            let s_idx = si.as_usize();
+            if line.score > best_q[q_idx] {
+                best_q[q_idx] = line.score;
+            }
+            if line.score > best_s[s_idx] {
+                best_s[s_idx] = line.score;
+            }
+        }
+    }
+
+    if stats.missing_bed_hits > 0 {
+        eprintln!(
+            "warning: dropped {} BlastTab hit(s) with gene IDs absent from BED (examples: {})",
+            stats.missing_bed_hits,
+            stats.missing_id_examples.join(", ")
+        );
+    }
+
+    // Reconcile shared best_score[g] across query and subject namespaces (exact JCVI dict semantics).
+    if config.is_self {
+        for (q_best, s_best) in best_q.iter_mut().zip(best_s.iter_mut()) {
+            let shared = q_best.max(*s_best);
+            *q_best = shared;
+            *s_best = shared;
+        }
+    } else {
+        for gene in qbed.genes() {
+            if let Some(s_rank) = sbed.rank_of(&gene.gene_id) {
+                let q_idx = gene.rank.as_usize();
+                let s_idx = s_rank.as_usize();
+                let shared = best_q[q_idx].max(best_s[s_idx]);
+                best_q[q_idx] = shared;
+                best_s[s_idx] = shared;
+            }
+        }
+    }
+
+    // Pass 2: replay stream and retain hits with strict `score / max(best_q, best_s) > cscore`.
+    let mut candidates: Vec<CandidateHit> = Vec::new();
+    {
+        let mut reader = open_blast()?;
+        while let Some(line) = reader.next_line()? {
+            if config.is_self
+                && self_prefilter_drops_hit(
+                    line.query,
+                    line.subject,
+                    line.pctid,
+                    line.evalue,
+                    line.score,
+                    config.self_remove,
+                )
+            {
+                continue;
+            }
+
+            let norm_q = normalize_gene_id(line.query, strip_names);
+            let norm_s = normalize_gene_id(line.subject, strip_names);
+
+            let (Some(mut qi), Some(mut si)) = (qbed.rank_of(norm_q), sbed.rank_of(norm_s)) else {
+                continue;
+            };
+
+            if config.is_self && qi > si {
+                std::mem::swap(&mut qi, &mut si);
+            }
+
+            if excluded_pairs.contains(&(qi, si)) {
+                continue;
+            }
+
+            let denom = best_q[qi.as_usize()].max(best_s[si.as_usize()]);
+            if denom > 0.0 && (line.score / denom) > config.cscore {
+                candidates.push(CandidateHit {
+                    qi,
+                    si,
+                    evalue: line.evalue,
+                    score: line.score,
+                    raw_tail: line.raw_tail.to_string(),
+                });
+            }
+        }
+    }
+    stats.cscore_passed_hits = candidates.len();
+
+    // Best-HSP deduplication: stable sort by score descending, retain first per (qi, si).
+    candidates.sort_by(|a, b| b.score.total_cmp(&a.score));
+    let mut seen_pairs: HashSet<(GeneRank, GeneRank)> = HashSet::with_capacity(candidates.len());
+    candidates.retain(|hit| seen_pairs.insert((hit.qi, hit.si)));
+    stats.deduped_hits = candidates.len();
+
+    // Tandem collapse (skipped when tandem_nmax == 0, matching JCVI).
+    if config.tandem_nmax > 0 {
+        let (cq, cs) = collapse_tandems(
+            &mut candidates,
+            qbed,
+            sbed,
+            config.tandem_nmax,
+            config.is_self,
+        );
+        stats.tandem_clusters_q = cq;
+        stats.tandem_clusters_s = cs;
+    }
+
+    // Emit 12-column `.filtered` rows.
+    for hit in &candidates {
+        let q_id = &qbed.by_rank(hit.qi).expect("valid q rank").gene_id;
+        let s_id = &sbed.by_rank(hit.si).expect("valid s rank").gene_id;
+        writeln!(filtered_writer, "{q_id}\t{s_id}\t{}", hit.raw_tail).map_err(|source| {
+            IoError::Stream {
+                source_name: "filtered output".to_string(),
+                source,
+            }
+        })?;
+    }
+    stats.filtered_hits = candidates.len();
+
+    Ok(stats)
+}
