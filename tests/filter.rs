@@ -1049,3 +1049,185 @@ fn filter_blast_file_skips_inverse_write_when_input_is_already_inverse_file() {
         fs::read_to_string(fx.join("S.S.last.P98L0.inverse.filtered")).unwrap()
     );
 }
+
+fn sorted_dir_entries(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+#[test]
+fn self_jcvi_compat_missing_input_does_not_create_or_truncate_inverse_or_leave_temps() {
+    let sbed = BedIndex::from_reader(
+        "Chr1\t0\t1000\tS1\nChr1\t2000\t3000\tS2\n".as_bytes(),
+        "S.bed",
+        BedParseOptions::default(),
+    )
+    .unwrap();
+    let cfg = FilterConfig {
+        is_self: true,
+        jcvi_compat: true,
+        compress: CompressMode::None,
+        ..FilterConfig::default()
+    };
+
+    // 1) Missing input with no pre-existing inverse file creates neither inverse nor temp files.
+    let fresh_dir = tempdir().unwrap();
+    let missing_blast = fresh_dir.path().join("S.S.last");
+    let err = filter_blast_file(
+        &missing_blast,
+        &sbed,
+        &sbed,
+        fresh_dir.path().join("S.S.last.filtered"),
+        &cfg,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err, IoError::ReadFile { ref path, .. } if path == &missing_blast),
+        "expected ReadFile for missing input, got {err:?}"
+    );
+    assert!(
+        !fresh_dir.path().join("S.S.last.P98L0.inverse").exists(),
+        "must not create .P98L0.inverse when input is missing"
+    );
+    assert!(sorted_dir_entries(fresh_dir.path()).is_empty());
+
+    // 2) Missing input with a pre-existing inverse file preserves its contents and leaves no temps.
+    let existing_dir = tempdir().unwrap();
+    let existing_missing_blast = existing_dir.path().join("S.S.last");
+    let preexisting_inv = existing_dir.path().join("S.S.last.P98L0.inverse");
+    let sentinel = "S1\tS2\t90.00\t200\t20\t0\t1\t200\t1\t200\t1e-40\t400\n";
+    fs::write(&preexisting_inv, sentinel).unwrap();
+
+    let err = filter_blast_file(
+        &existing_missing_blast,
+        &sbed,
+        &sbed,
+        existing_dir.path().join("S.S.last.filtered"),
+        &cfg,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err, IoError::ReadFile { ref path, .. } if path == &existing_missing_blast),
+        "expected ReadFile for missing input, got {err:?}"
+    );
+    assert_eq!(fs::read_to_string(&preexisting_inv).unwrap(), sentinel);
+    assert_eq!(
+        sorted_dir_entries(existing_dir.path()),
+        vec!["S.S.last.P98L0.inverse"]
+    );
+}
+
+#[test]
+fn self_jcvi_compat_midfile_parse_error_preserves_inverse_and_cleans_up_temp() {
+    let sbed = BedIndex::from_reader(
+        "Chr1\t0\t1000\tS1\nChr1\t2000\t3000\tS2\n".as_bytes(),
+        "S.bed",
+        BedParseOptions::default(),
+    )
+    .unwrap();
+    let cfg = FilterConfig {
+        is_self: true,
+        jcvi_compat: true,
+        compress: CompressMode::None,
+        ..FilterConfig::default()
+    };
+    // Line 1 passes the self pre-filter and writes to the staged inverse temp file;
+    // Line 2 fails parsing mid-file.
+    let bad_blast_payload = concat!(
+        "S1\tS2\t90.00\t200\t20\t0\t1\t200\t1\t200\t1e-40\t400\n",
+        "malformed_row_midfile\n",
+    );
+
+    // 1) No pre-existing inverse file: no partial .P98L0.inverse, no .filtered, no sibling temp.
+    let fresh_dir = tempdir().unwrap();
+    let blast_path = fresh_dir.path().join("S.S.last");
+    fs::write(&blast_path, bad_blast_payload).unwrap();
+
+    let err = filter_blast_file(
+        &blast_path,
+        &sbed,
+        &sbed,
+        fresh_dir.path().join("S.S.last.filtered"),
+        &cfg,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err, IoError::MalformedBlastTab { line: 2, .. }),
+        "expected MalformedBlastTab at line 2, got {err:?}"
+    );
+    assert!(!fresh_dir.path().join("S.S.last.P98L0.inverse").exists());
+    assert!(!fresh_dir.path().join("S.S.last.filtered").exists());
+    assert_eq!(sorted_dir_entries(fresh_dir.path()), vec!["S.S.last"]);
+
+    // 2) Pre-existing inverse file: original contents stay intact and sibling temp is removed.
+    let existing_dir = tempdir().unwrap();
+    let blast_path = existing_dir.path().join("S.S.last");
+    fs::write(&blast_path, bad_blast_payload).unwrap();
+    let preexisting_inv = existing_dir.path().join("S.S.last.P98L0.inverse");
+    let sentinel = "S1\tS2\t88.00\t180\t21\t0\t1\t180\t1\t180\t1e-35\t350\n";
+    fs::write(&preexisting_inv, sentinel).unwrap();
+
+    let err = filter_blast_file(
+        &blast_path,
+        &sbed,
+        &sbed,
+        existing_dir.path().join("S.S.last.filtered"),
+        &cfg,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err, IoError::MalformedBlastTab { line: 2, .. }),
+        "expected MalformedBlastTab at line 2, got {err:?}"
+    );
+    assert_eq!(fs::read_to_string(&preexisting_inv).unwrap(), sentinel);
+    assert!(!existing_dir.path().join("S.S.last.filtered").exists());
+    assert_eq!(
+        sorted_dir_entries(existing_dir.path()),
+        vec!["S.S.last", "S.S.last.P98L0.inverse"]
+    );
+}
+
+#[test]
+fn self_jcvi_compat_valid_empty_blast_emits_empty_inverse_and_filtered_with_no_temps() {
+    let dir = tempdir().unwrap();
+    let sbed = BedIndex::from_reader(
+        "Chr1\t0\t1000\tS1\nChr1\t2000\t3000\tS2\n".as_bytes(),
+        "S.bed",
+        BedParseOptions::default(),
+    )
+    .unwrap();
+    let blast_path = dir.path().join("S.S.last");
+    fs::write(&blast_path, "").unwrap();
+
+    let cfg = FilterConfig {
+        is_self: true,
+        jcvi_compat: true,
+        compress: CompressMode::None,
+        ..FilterConfig::default()
+    };
+    let out = filter_blast_file(
+        &blast_path,
+        &sbed,
+        &sbed,
+        dir.path().join("S.S.last.filtered"),
+        &cfg,
+    )
+    .unwrap();
+
+    let inv_path = out
+        .inverse_path
+        .expect("valid empty self input under --jcvi-compat must emit .P98L0.inverse");
+    assert_eq!(inv_path, dir.path().join("S.S.last.P98L0.inverse"));
+    assert_eq!(fs::read_to_string(&inv_path).unwrap(), "");
+    assert_eq!(fs::read_to_string(&out.filtered_path).unwrap(), "");
+    assert_eq!(out.stats.raw_hits, 0);
+    assert_eq!(out.stats.filtered_hits, 0);
+    assert_eq!(
+        sorted_dir_entries(dir.path()),
+        vec!["S.S.last", "S.S.last.P98L0.inverse", "S.S.last.filtered"]
+    );
+}
