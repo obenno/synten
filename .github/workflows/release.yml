@@ -1,0 +1,201 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Build, package, and smoke-test without creating a GitHub Release"
+        type: boolean
+        default: true
+      version:
+        description: "Optional version override (defaults to tag without leading 'v' or Cargo.toml version)"
+        type: string
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Package (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-22.04
+            platform_slug: linux-x64
+            primary: true
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-22.04-arm
+            platform_slug: linux-arm64
+            primary: false
+          - target: x86_64-apple-darwin
+            os: macos-15-intel
+            platform_slug: darwin-x64
+            primary: false
+          - target: aarch64-apple-darwin
+            os: macos-14
+            platform_slug: darwin-arm64
+            primary: false
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Install Linux C++ & zlib build dependencies for LAST
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential zlib1g-dev
+
+      - name: Determine release version
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -n "${{ inputs.version }}" ]]; then
+            ver="${{ inputs.version }}"
+          elif [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            ver="${GITHUB_REF_NAME#v}"
+          else
+            ver="$(awk '
+              /^\[package\]/ { in_pkg = 1; next }
+              /^\[/ { in_pkg = 0 }
+              in_pkg && /^version[[:space:]]*=/ { gsub(/^[^"]*"|".*$/, ""); print; exit }
+            ' Cargo.toml)"
+          fi
+          echo "RELEASE_VERSION=${ver}" >> "$GITHUB_ENV"
+          echo "Resolved release version: ${ver}"
+
+      - name: Run npm launcher tests
+        run: npm --prefix npm/synten test
+
+      - name: Build pinned LAST v1655
+        shell: bash
+        run: |
+          set -euo pipefail
+          scripts/build-last.sh --out-dir "${RUNNER_TEMP}/last-dist"
+
+      - name: Build release synten binary
+        run: cargo build --release --locked --target ${{ matrix.target }}
+
+      - name: Assemble release archives, npm tarballs, and run smoke tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          scripts/package-release.sh \
+            --target "${{ matrix.target }}" \
+            --synten-bin "target/${{ matrix.target }}/release/synten" \
+            --last-dir "${RUNNER_TEMP}/last-dist" \
+            --out-dir dist \
+            --version "${RELEASE_VERSION}" \
+            --smoke-test
+
+      - name: Stage GPLv3 corresponding source & deduplicate arch-independent tarball
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${{ matrix.primary }}" == "true" ]]; then
+            if [[ ! -f "${RUNNER_TEMP}/last-dist/last-1655-source.tar.gz" ]]; then
+              echo "ERROR: missing GPLv3 corresponding source tarball last-1655-source.tar.gz" >&2
+              exit 1
+            fi
+            cp "${RUNNER_TEMP}/last-dist/last-1655-source.tar.gz" dist/last-1655-source.tar.gz
+          else
+            # Keep a single copy of the arch-independent launcher tarball from the primary leg
+            rm -f "dist/synten-${RELEASE_VERSION}.tgz"
+          fi
+          ls -la dist/
+
+      - name: Upload target artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+
+  release:
+    name: Checksums & GitHub Release
+    needs: [build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download all target artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          path: dist
+          merge-multiple: true
+
+      - name: Verify completeness, GPLv3 source tarball, and generate SHA256SUMS.txt
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd dist
+          ls -la
+
+          # Verify standalone checksums emitted by each build leg
+          for sha_file in synten-*.tar.gz.sha256; do
+            sha256sum -c "$sha_file"
+          done
+
+          # Verify GPLv3 §6(d) corresponding source archive is present
+          test -s last-1655-source.tar.gz
+
+          # Verify all 4 target archives, 4 npm platform packages, and 1 npm launcher tarball
+          for target in \
+            x86_64-unknown-linux-gnu \
+            aarch64-unknown-linux-gnu \
+            x86_64-apple-darwin \
+            aarch64-apple-darwin; do
+            ls synten-*-"${target}".tar.gz >/dev/null
+          done
+          for slug in linux-x64 linux-arm64 darwin-x64 darwin-arm64; do
+            ls synten-"${slug}"-*.tgz >/dev/null
+          done
+          ls synten-[0-9]*.tgz >/dev/null
+
+          # Generate deterministic aggregated SHA256SUMS.txt
+          LC_ALL=C sh -c 'sha256sum *.tar.gz *.tgz > SHA256SUMS.txt'
+          cat SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
+
+      - name: Upload combined release bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: synten-release-bundle
+          path: dist/*
+          if-no-files-found: error
+
+      - name: Create GitHub Release (tag push only)
+        if: startsWith(github.ref, 'refs/tags/v') && inputs.dry_run != true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          gh release create "${GITHUB_REF_NAME}" dist/* \
+            --title "synten ${GITHUB_REF_NAME}" \
+            --generate-notes
