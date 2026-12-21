@@ -100,9 +100,9 @@ impl From<ReportError> for CliError {
 impl From<ProjectError> for CliError {
     fn from(err: ProjectError) -> Self {
         match err {
-            ProjectError::InvalidIter(_) | ProjectError::InvalidCutoff(_) => {
-                Self::Usage(err.to_string())
-            }
+            ProjectError::InvalidIter(_)
+            | ProjectError::InvalidCutoff(_)
+            | ProjectError::InvalidSelfRemove(_) => Self::Usage(err.to_string()),
             other => Self::Runtime(other.to_string()),
         }
     }
@@ -852,6 +852,8 @@ fn run_ortholog(global: &GlobalOpts, args: &OrthologArgs) -> Result<(), CliError
             } else {
                 args.raw.no_strip_names
             },
+            is_self: beds.is_self,
+            self_remove: args.raw.self_remove,
         };
         cscore_file(&last_path, &rbh_path, &cscore_config)?;
 
@@ -1509,6 +1511,7 @@ fn run_cscore(global: &GlobalOpts, args: &CscoreArgs) -> Result<(), CliError> {
     let config = CscoreConfig {
         cutoff: args.cutoff,
         no_strip_names: args.no_strip_names,
+        ..CscoreConfig::default()
     };
     config.validate()?;
     global.ensure_out_dir()?;

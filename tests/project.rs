@@ -395,6 +395,7 @@ fn cscore_strict_cutoff_no_strip_names_self_skip_and_repeated_hsps() {
         &CscoreConfig {
             cutoff: 0.8,
             no_strip_names: false,
+            ..CscoreConfig::default()
         },
     )
     .unwrap();
@@ -410,6 +411,7 @@ fn cscore_strict_cutoff_no_strip_names_self_skip_and_repeated_hsps() {
         &CscoreConfig {
             cutoff: 0.799,
             no_strip_names: true,
+            ..CscoreConfig::default()
         },
     )
     .unwrap();
@@ -427,6 +429,7 @@ fn cscore_strict_cutoff_no_strip_names_self_skip_and_repeated_hsps() {
             &CscoreConfig {
                 cutoff: bad,
                 no_strip_names: false,
+                ..CscoreConfig::default()
             },
         )
         .unwrap_err();
@@ -1077,4 +1080,128 @@ fn cli_ortholog_rejects_full_combined_with_quota() {
             "expected actionable 1:1 quota explanation, got: {stderr}"
         );
     }
+}
+
+#[test]
+fn cscore_inline_self_prefilter_drops_high_identity_hits_and_preserves_paralog_rbh() {
+    use synten::io::BlastTabReader;
+
+    let raw_last = concat!(
+        // Raw identical self-hit -> dropped in both modes.
+        "S1.1\tS1.1\t95.00\t200\t10\t0\t1\t200\t1\t200\t1e-50\t1000\n",
+        // High-identity self-comparison hit (pctid >= 98 && evalue <= 0.01) -> dropped when is_self=true.
+        "S1\tS2\t98.00\t200\t4\t0\t1\t200\t1\t200\t0.01\t900\n",
+        // Valid paralog RBH for S1 that would be suppressed if S1 vs S2 polluted best_score[S1]=900.
+        "S1\tS5\t85.00\t180\t27\t0\t1\t180\t1\t180\t1e-30\t400\n",
+        // High pctid but evalue > 0.01 -> survives inline self pre-filter.
+        "S3\tS4\t99.50\t120\t1\t0\t1\t120\t1\t120\t0.011\t300\n",
+    );
+
+    // Without is_self: S1 vs S2 wins best_score=900 and suppresses S1 vs S5 (400/900 = 0.44).
+    let res_non_self = extract_cscore_replay(
+        || {
+            Ok(BlastTabReader::new(
+                Cursor::new(raw_last.as_bytes()),
+                "inline.last",
+            ))
+        },
+        &CscoreConfig::default(),
+    )
+    .unwrap();
+    let pairs_non_self: Vec<(&str, &str)> = res_non_self
+        .pairs
+        .iter()
+        .map(|p| (p.query.as_str(), p.subject.as_str()))
+        .collect();
+    assert_eq!(pairs_non_self, vec![("S1", "S2"), ("S3", "S4")]);
+    assert_eq!(res_non_self.stats.self_prefilter_dropped, 0);
+
+    // With is_self=true: S1 vs S2 is dropped before Pass 1 best_score so S1 vs S5 wins RBH!
+    let res_self = extract_cscore_replay(
+        || {
+            Ok(BlastTabReader::new(
+                Cursor::new(raw_last.as_bytes()),
+                "inline.last",
+            ))
+        },
+        &CscoreConfig {
+            is_self: true,
+            ..CscoreConfig::default()
+        },
+    )
+    .unwrap();
+    let pairs_self: Vec<(&str, &str)> = res_self
+        .pairs
+        .iter()
+        .map(|p| (p.query.as_str(), p.subject.as_str()))
+        .collect();
+    assert_eq!(pairs_self, vec![("S1", "S5"), ("S3", "S4")]);
+    assert_eq!(res_self.stats.self_hits_dropped, 1);
+    assert_eq!(res_self.stats.self_prefilter_dropped, 1);
+
+    // Invalid self_remove when is_self=true is rejected.
+    for bad in [-1.0, 100.5, f64::NAN, f64::INFINITY] {
+        let err = extract_cscore_replay(
+            || {
+                Ok(BlastTabReader::new(
+                    Cursor::new(raw_last.as_bytes()),
+                    "inline.last",
+                ))
+            },
+            &CscoreConfig {
+                is_self: true,
+                self_remove: bad,
+                ..CscoreConfig::default()
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(err, ProjectError::InvalidSelfRemove(_)));
+    }
+}
+
+#[test]
+fn cli_ortholog_full_self_comparison_applies_inline_self_prefilter_before_rbh_recruitment() {
+    let tmp = tempfile::tempdir().unwrap();
+    copy_fixture_files("self_small", &["S.bed", "S.S.last"], tmp.path());
+
+    // Append two hits for unanchored S1g000:
+    //  1) High-identity hit (pctid=99.0 >= 98, evalue=1e-60 <= 0.01, score=950) -> MUST be dropped.
+    //  2) Valid paralog hit (pctid=88.0, evalue=1e-35, score=400) -> MUST become RBH & be recruited.
+    let last_path = tmp.path().join("S.S.last");
+    let mut last_content = fs::read_to_string(&last_path).unwrap();
+    last_content.push_str(
+        "S1g000\tS2g014\t99.00\t240\t2\t0\t1\t240\t1\t240\t1e-60\t950\n\
+         S1g000\tS2g013\t88.00\t180\t21\t0\t1\t180\t1\t180\t1e-35\t400\n",
+    );
+    fs::write(&last_path, last_content).unwrap();
+
+    let out = synten_cmd(tmp.path())
+        .args(["ortholog", "S", "S", "--full"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "self ortholog --full failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let rbh = read_decoded(&tmp.path().join("S.S.rbh"));
+    assert!(
+        !rbh.contains("S1g000\tS2g014\t"),
+        "high-identity self hit S1g000->S2g014 must be pre-filtered out of S.S.rbh:\n{rbh}"
+    );
+    assert!(
+        rbh.contains("S1g000\tS2g013\t1.00\n"),
+        "valid paralog RBH S1g000->S2g013 must survive in S.S.rbh:\n{rbh}"
+    );
+
+    let ortholog = read_decoded(&tmp.path().join("S.S.ortholog"));
+    assert!(
+        ortholog.lines().any(|l| l == "S1g000\tS2g013"),
+        "S.S.ortholog must recruit valid paralog S2g013 for S1g000:\n{ortholog}"
+    );
+    assert!(
+        !ortholog.lines().any(|l| l == "S1g000\tS2g014"),
+        "S.S.ortholog must NOT recruit pre-filtered S2g014 for S1g000:\n{ortholog}"
+    );
 }

@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 use thiserror::Error;
 
-use crate::filter::normalize_gene_id;
+use crate::filter::{DEFAULT_SELF_REMOVE, normalize_gene_id, self_prefilter_drops_hit};
 use crate::io::{
     BedIndex, BlastTabReader, CompressionCodec, IoError, StagedTempFile, SyntenyBlock,
     create_writer, open_reader, paths_match, read_anchors, rebase_filename_to_dir,
@@ -35,6 +35,8 @@ pub enum ProjectError {
     InvalidIter(usize),
     #[error("invalid --cutoff value '{0}': expected a finite number in [0.0, 1.0]")]
     InvalidCutoff(f64),
+    #[error("invalid --self_remove value '{0}': expected a finite number in [0.0, 100.0]")]
+    InvalidSelfRemove(f64),
 }
 
 /// Configuration for `synteny mcscan` iterative 1D track projection.
@@ -344,6 +346,11 @@ pub struct CscoreConfig {
     pub cutoff: f64,
     /// Preserve raw gene IDs without stripping `|...` or single-character `.N` suffixes.
     pub no_strip_names: bool,
+    /// Whether this extraction is part of a Self Comparison (same genome vs itself).
+    pub is_self: bool,
+    /// Percent-identity threshold for inline Self Comparison pre-filtering
+    /// (`pctid >= self_remove && evalue <= 0.01`). Default: `98.0`.
+    pub self_remove: f64,
 }
 
 impl Default for CscoreConfig {
@@ -351,15 +358,23 @@ impl Default for CscoreConfig {
         Self {
             cutoff: DEFAULT_RBH_CUTOFF,
             no_strip_names: false,
+            is_self: false,
+            self_remove: DEFAULT_SELF_REMOVE,
         }
     }
 }
 
 impl CscoreConfig {
-    /// Validates that `cutoff` is finite and within `[0.0, 1.0]`.
+    /// Validates semantic configuration invariants (`cutoff` in `[0.0, 1.0]`, and `self_remove`
+    /// in `[0.0, 100.0]` when `is_self` is enabled).
     pub fn validate(&self) -> Result<(), ProjectError> {
         if !self.cutoff.is_finite() || !(0.0..=1.0).contains(&self.cutoff) {
             return Err(ProjectError::InvalidCutoff(self.cutoff));
+        }
+        if self.is_self
+            && (!self.self_remove.is_finite() || !(0.0..=100.0).contains(&self.self_remove))
+        {
+            return Err(ProjectError::InvalidSelfRemove(self.self_remove));
         }
         Ok(())
     }
@@ -378,6 +393,7 @@ pub struct RbhPair {
 pub struct CscoreStats {
     pub raw_hits: usize,
     pub self_hits_dropped: usize,
+    pub self_prefilter_dropped: usize,
     pub passed_pairs: usize,
 }
 
@@ -421,6 +437,14 @@ where
         let mut reader = open_pass()?;
         while let Some(line) = reader.next_line()? {
             stats.raw_hits += 1;
+            if config.is_self && self_prefilter_drops_hit(&line, config.self_remove) {
+                if line.query == line.subject {
+                    stats.self_hits_dropped += 1;
+                } else {
+                    stats.self_prefilter_dropped += 1;
+                }
+                continue;
+            }
             let q = normalize_gene_id(line.query, strip_names);
             let s = normalize_gene_id(line.subject, strip_names);
             if q == s {
@@ -437,6 +461,9 @@ where
     if !best_score.is_empty() {
         let mut reader = open_pass()?;
         while let Some(line) = reader.next_line()? {
+            if config.is_self && self_prefilter_drops_hit(&line, config.self_remove) {
+                continue;
+            }
             let q = normalize_gene_id(line.query, strip_names);
             let s = normalize_gene_id(line.subject, strip_names);
             if q == s {

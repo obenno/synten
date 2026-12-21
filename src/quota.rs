@@ -624,7 +624,10 @@ impl BipSolver for PureRustBipSolver {
             .map(|local_j| active_to_orig[local_j])
             .collect();
         selected.sort_unstable();
-        let objective = selected.iter().map(|&j| problem.weights[j]).sum();
+        let objective = selected
+            .iter()
+            .map(|&j| problem.weights[j])
+            .fold(0u64, u64::saturating_add);
         Ok(BipSolution {
             selected,
             objective,
@@ -886,7 +889,7 @@ impl<'a> ComponentContext<'a> {
             .iter()
             .enumerate()
             .filter_map(|(j, &sel)| if sel { Some(self.weights[j]) } else { None })
-            .sum();
+            .fold(0u64, u64::saturating_add);
         if obj > self.best_obj
             || (obj == self.best_obj && is_lex_better(cand_mask, &self.best_mask))
         {
@@ -1116,7 +1119,10 @@ fn branch_and_bound(
     }
 
     // Quick trivial sum upper bound before allocating LP structures.
-    let undecided_weight_sum: u64 = undecided_vars.iter().map(|&v| ctx.weights[v]).sum();
+    let undecided_weight_sum: u64 = undecided_vars
+        .iter()
+        .map(|&v| ctx.weights[v])
+        .fold(0u64, u64::saturating_add);
     if fixed_obj.saturating_add(undecided_weight_sum) <= ctx.best_obj {
         return;
     }
@@ -1174,8 +1180,8 @@ fn branch_and_bound(
 
     // Solve LP relaxation via bounded-variable primal simplex and compute sound Weak Duality bound.
     let lp = solve_lp_relaxation(&sub_weights, &sub_constraints);
-    let dual_upper = if lp.dual_bound.is_finite() && lp.dual_bound < (u64::MAX as f64) {
-        fixed_obj.saturating_add((lp.dual_bound + 1e-7).floor().max(0.0) as u64)
+    let dual_upper = if lp.dual_bound.is_finite() && lp.dual_bound < ((1u64 << 52) as f64) {
+        fixed_obj.saturating_add((lp.dual_bound * (1.0 + 1e-12) + 1e-7).floor().max(0.0) as u64)
     } else {
         u64::MAX
     };

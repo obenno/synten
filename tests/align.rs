@@ -1228,3 +1228,245 @@ fn cli_force_align_removes_stale_sibling_last_file_across_codec_switch() {
         fs::read_to_string(golden.join("A.B.anchors")).unwrap()
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn cli_ortholog_guards_leading_dash_relative_paths_for_lastdb_and_lastal() {
+    let dir = TempDir::new().expect("tempdir");
+    let bin_dir = dir.path().join("mock_bin");
+    fs::create_dir_all(&bin_dir).unwrap();
+
+    let log_file = dir.path().join("dash_args.log");
+    let golden = common::fixture_dir("cross_small");
+    let payload_file = golden.join("A.B.last");
+
+    // Strict mock lastdb/lastal that simulates getopt rejecting any positional arg starting with '-'.
+    let lastdb_body = format!(
+        r#"if [ "${{1:-}}" = "--version" ]; then
+  printf 'lastdb 1655\n'
+  exit 0
+fi
+printf 'lastdb:' >> '{log}'
+for a in "$@"; do printf ' [%s]' "$a" >> '{log}'; done
+printf '\n' >> '{log}'
+if [ "$1" = "-p" ]; then
+  prefix="$2"
+  fasta="$3"
+else
+  prefix="$1"
+  fasta="$2"
+fi
+case "$prefix" in -*) printf 'getopt rejected prefix %s\n' "$prefix" >&2; exit 99 ;; esac
+case "$fasta" in -*) printf 'getopt rejected fasta %s\n' "$fasta" >&2; exit 99 ;; esac
+[ -f "$fasta" ] || {{ printf 'missing fasta %s\n' "$fasta" >&2; exit 2; }}
+printf 'version=1655\n' > "${{prefix}}.prj"
+"#,
+        log = log_file.to_str().unwrap()
+    );
+    let lastal_body = format!(
+        r#"if [ "${{1:-}}" = "--version" ]; then
+  printf 'lastal 1655\n'
+  exit 0
+fi
+printf 'lastal:' >> '{log}'
+for a in "$@"; do printf ' [%s]' "$a" >> '{log}'; done
+printf '\n' >> '{log}'
+prefix="$8"
+query="$9"
+case "$prefix" in -*) printf 'getopt rejected db %s\n' "$prefix" >&2; exit 99 ;; esac
+case "$query" in -*) printf 'getopt rejected query %s\n' "$query" >&2; exit 99 ;; esac
+[ -f "${{prefix}}.prj" ] || {{ printf 'missing index %s.prj\n' "$prefix" >&2; exit 3; }}
+[ -f "$query" ] || {{ printf 'missing query %s\n' "$query" >&2; exit 4; }}
+while IFS= read -r line || [ -n "$line" ]; do
+  printf '%s\n' "$line"
+done < '{payload}'
+"#,
+        log = log_file.to_str().unwrap(),
+        payload = payload_file.to_str().unwrap()
+    );
+    write_executable_script(&bin_dir, "lastdb", &lastdb_body);
+    write_executable_script(&bin_dir, "lastal", &lastal_body);
+
+    fs::copy(golden.join("A.bed"), dir.path().join("-spA.bed")).unwrap();
+    fs::copy(golden.join("B.bed"), dir.path().join("-spB.bed")).unwrap();
+    fs::write(dir.path().join("-spA.pep"), ">A1g01\nMKTLL\n").unwrap();
+    fs::write(dir.path().join("-spB.pep"), ">B1g01\nMKTLL\n").unwrap();
+
+    let prov_path = dir.path().join("prov.json");
+    let out = common::synten_cmd(dir.path())
+        .args([
+            "ortholog",
+            "--dbtype",
+            "prot",
+            "--compress",
+            "none",
+            "--last-dir",
+        ])
+        .arg(&bin_dir)
+        .args(["--cache-dir=-cache", "--provenance"])
+        .arg(&prov_path)
+        .args(["--", "-spA", "-spB"])
+        .output()
+        .expect("run ortholog with leading-dash relative paths");
+    assert!(
+        out.status.success(),
+        "leading-dash relative paths failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let log = fs::read_to_string(&log_file).expect("read mock log");
+    let lastdb_line = log
+        .lines()
+        .find(|l| l.starts_with("lastdb:"))
+        .expect("lastdb log line");
+    let lastal_line = log
+        .lines()
+        .find(|l| l.starts_with("lastal:"))
+        .expect("lastal log line");
+    assert!(
+        lastdb_line.contains("[./-cache/") && lastdb_line.contains("[./-spB.pep]"),
+        "expected ./-prefixed paths in lastdb args, got: {lastdb_line}"
+    );
+    assert!(
+        lastal_line.contains("[./-cache/") && lastal_line.contains("[./-spA.pep]"),
+        "expected ./-prefixed paths in lastal args, got: {lastal_line}"
+    );
+
+    let prov = fs::read_to_string(&prov_path).expect("read provenance json");
+    assert!(
+        prov.contains("\"./-spB.pep\"") && prov.contains("\"./-spA.pep\""),
+        "provenance should record ./-prefixed invoked args, got:\n{prov}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn unix_temp_cache_fallback_is_per_user_0700_and_rejects_symlinks() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::process::Command;
+
+    let dir = TempDir::new().expect("tempdir");
+    let bin_dir = dir.path().join("mock_bin");
+    let work_dir = dir.path().join("work");
+    let tmp_root = dir.path().join("tmpdir");
+    fs::create_dir_all(&bin_dir).unwrap();
+    fs::create_dir_all(&work_dir).unwrap();
+    fs::create_dir_all(&tmp_root).unwrap();
+
+    let log_file = dir.path().join("last.log");
+    let golden = common::fixture_dir("cross_small");
+    install_mock_last(&bin_dir, "1655", &log_file, &golden.join("A.B.last"));
+
+    common::copy_fixture_files("cross_small", &["A.bed", "B.bed"], &work_dir);
+    let a_pep = work_dir.join("A.pep");
+    let b_pep = work_dir.join("B.pep");
+    fs::write(&a_pep, ">A1g01\nMKTLL\n").unwrap();
+    fs::write(&b_pep, ">B1g01\nMKTLL\n").unwrap();
+
+    // 1) With XDG_CACHE_HOME and HOME unset, default_cache_dir() creates a user-scoped 0700 dir
+    //    under TMPDIR (never bare <TMPDIR>/synten-last-index).
+    let prov_path = work_dir.join("prov.json");
+    let out = Command::new(env!("CARGO_BIN_EXE_synten"))
+        .current_dir(&work_dir)
+        .env("PATH", "")
+        .env("TMPDIR", &tmp_root)
+        .env_remove("XDG_CACHE_HOME")
+        .env_remove("HOME")
+        .args(["ortholog", "A", "B", "--dbtype", "prot", "--last-dir"])
+        .arg(&bin_dir)
+        .args(["--provenance"])
+        .arg(&prov_path)
+        .output()
+        .expect("run ortholog with unset XDG_CACHE_HOME/HOME");
+    assert!(
+        out.status.success(),
+        "ortholog with unset XDG_CACHE_HOME/HOME failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        !tmp_root.join("synten-last-index").exists(),
+        "must not create bare shared synten-last-index directory"
+    );
+    let scoped_dirs: Vec<PathBuf> = fs::read_dir(&tmp_root)
+        .unwrap()
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("synten-last-index-") && n.len() > 18)
+        })
+        .collect();
+    assert_eq!(
+        scoped_dirs.len(),
+        1,
+        "expected exactly one user-scoped cache dir in TMPDIR, found: {scoped_dirs:?}"
+    );
+    let mode = fs::metadata(&scoped_dirs[0]).unwrap().permissions().mode() & 0o777;
+    assert_eq!(
+        mode, 0o700,
+        "created cache dir should have 0700 permissions, got {mode:o}"
+    );
+
+    // 2) Symlink cache_dir inside env::temp_dir() is rejected rather than trusted as a cache hit.
+    let target_hash = hash_file_blake3(&b_pep).unwrap();
+    let cache_key =
+        compute_index_cache_key(&target_hash, MoleculeMode::Protein, "lastdb 1655", &["-p"]);
+
+    let attacker_root = dir.path().join("attacker_cache");
+    fs::create_dir_all(attacker_root.join(&cache_key)).unwrap();
+    fs::write(
+        attacker_root.join(&cache_key).join("db.prj"),
+        "poisoned=1\n",
+    )
+    .unwrap();
+    let symlink_cache = dir.path().join("symlink_cache");
+    symlink(&attacker_root, &symlink_cache).unwrap();
+
+    let cfg_sym_cache = AlignConfig {
+        query_fasta: a_pep.clone(),
+        subject_fasta: b_pep.clone(),
+        mode: MoleculeMode::Protein,
+        cpus: 1,
+        compress: CompressMode::None,
+        last_dir: Some(bin_dir.clone()),
+        cache_dir: Some(symlink_cache),
+        provenance_path: None,
+        output_base: dir.path().join("sym_cache.last"),
+    };
+    let err_sym_cache =
+        run_last_align(&cfg_sym_cache).expect_err("symlink cache_dir in temp dir must be rejected");
+    match err_sym_cache {
+        AlignError::Fs { source, .. } => {
+            assert_eq!(source.kind(), std::io::ErrorKind::PermissionDenied);
+        }
+        other => panic!("expected AlignError::Fs PermissionDenied, got: {other:?}"),
+    }
+
+    // 3) Symlink entry_dir inside a real cache_dir under temp dir is rejected (no poisoned hit).
+    let real_cache = dir.path().join("real_cache");
+    fs::create_dir_all(&real_cache).unwrap();
+    let attacker_entry = dir.path().join("attacker_entry");
+    fs::create_dir_all(&attacker_entry).unwrap();
+    fs::write(attacker_entry.join("db.prj"), "poisoned=1\n").unwrap();
+    symlink(&attacker_entry, real_cache.join(&cache_key)).unwrap();
+
+    let cfg_sym_entry = AlignConfig {
+        query_fasta: a_pep,
+        subject_fasta: b_pep,
+        mode: MoleculeMode::Protein,
+        cpus: 1,
+        compress: CompressMode::None,
+        last_dir: Some(bin_dir),
+        cache_dir: Some(real_cache),
+        provenance_path: None,
+        output_base: dir.path().join("sym_entry.last"),
+    };
+    let err_sym_entry =
+        run_last_align(&cfg_sym_entry).expect_err("symlink entry_dir must be rejected");
+    match err_sym_entry {
+        AlignError::Fs { source, .. } => {
+            assert_eq!(source.kind(), std::io::ErrorKind::PermissionDenied);
+        }
+        other => panic!("expected AlignError::Fs PermissionDenied, got: {other:?}"),
+    }
+}

@@ -1,5 +1,6 @@
 //! Upstream LAST (`lastdb` / `lastal`) subprocess adapter, index cache keying, and provenance capture.
 
+use std::borrow::Cow;
 use std::env;
 use std::ffi::OsString;
 use std::fmt::Write as _;
@@ -81,11 +82,56 @@ pub fn default_cpus() -> usize {
         .unwrap_or(1)
 }
 
-/// Resolves the platform-specific default cache directory for reusable LAST indexes.
-pub fn default_cache_dir() -> PathBuf {
+/// Guards relative paths beginning with `-` by prefixing `./` so upstream LAST's `getopt`
+/// parser cannot misinterpret a filename or cache prefix as an option flag or stdin `-`.
+fn safe_cli_path(path: &Path) -> Cow<'_, Path> {
+    if path.is_relative() && path.as_os_str().as_encoded_bytes().starts_with(b"-") {
+        Cow::Owned(Path::new(".").join(path))
+    } else {
+        Cow::Borrowed(path)
+    }
+}
+
+#[cfg(unix)]
+fn current_unix_uid() -> Option<u32> {
+    use std::os::unix::fs::MetadataExt;
+    fs::metadata("/proc/self").ok().map(|m| m.uid())
+}
+
+#[cfg(unix)]
+fn sanitize_user_tag(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .take(64)
+        .collect()
+}
+
+#[cfg(unix)]
+fn unix_temp_user_tag() -> String {
+    if let Some(uid) = current_unix_uid() {
+        return format!("uid-{uid}");
+    }
+    for key in ["USER", "LOGNAME"] {
+        if let Ok(val) = env::var(key) {
+            let sanitized = sanitize_user_tag(&val);
+            if !sanitized.is_empty() {
+                return format!("user-{sanitized}");
+            }
+        }
+    }
+    format!("pid-{}", std::process::id())
+}
+
+fn resolve_default_cache_dir(
+    xdg_cache_home: Option<OsString>,
+    home: Option<OsString>,
+    local_app_data: Option<OsString>,
+    temp_dir: PathBuf,
+) -> PathBuf {
     #[cfg(target_os = "macos")]
     {
-        if let Some(home) = env::var_os("HOME") {
+        let _ = (&xdg_cache_home, &local_app_data);
+        if let Some(home) = home {
             if !home.is_empty() {
                 return PathBuf::from(home)
                     .join("Library")
@@ -98,12 +144,13 @@ pub fn default_cache_dir() -> PathBuf {
 
     #[cfg(all(unix, not(target_os = "macos")))]
     {
-        if let Some(xdg) = env::var_os("XDG_CACHE_HOME") {
+        let _ = &local_app_data;
+        if let Some(xdg) = xdg_cache_home {
             if !xdg.is_empty() {
                 return PathBuf::from(xdg).join("synten").join("last-index");
             }
         }
-        if let Some(home) = env::var_os("HOME") {
+        if let Some(home) = home {
             if !home.is_empty() {
                 return PathBuf::from(home)
                     .join(".cache")
@@ -115,7 +162,8 @@ pub fn default_cache_dir() -> PathBuf {
 
     #[cfg(windows)]
     {
-        if let Some(local_app_data) = env::var_os("LOCALAPPDATA") {
+        let _ = (&xdg_cache_home, &home);
+        if let Some(local_app_data) = local_app_data {
             if !local_app_data.is_empty() {
                 return PathBuf::from(local_app_data)
                     .join("synten")
@@ -124,7 +172,24 @@ pub fn default_cache_dir() -> PathBuf {
         }
     }
 
-    env::temp_dir().join("synten-last-index")
+    #[cfg(unix)]
+    {
+        temp_dir.join(format!("synten-last-index-{}", unix_temp_user_tag()))
+    }
+    #[cfg(not(unix))]
+    {
+        temp_dir.join("synten-last-index")
+    }
+}
+
+/// Resolves the platform-specific default cache directory for reusable LAST indexes.
+pub fn default_cache_dir() -> PathBuf {
+    resolve_default_cache_dir(
+        env::var_os("XDG_CACHE_HOME"),
+        env::var_os("HOME"),
+        env::var_os("LOCALAPPDATA"),
+        env::temp_dir(),
+    )
 }
 
 /// Errors returned while discovering, invoking, caching, or recording upstream LAST runs.
@@ -553,7 +618,20 @@ impl StagedDir {
         for _ in 0..MAX_TEMP_CREATE_ATTEMPTS {
             let seq = STAGING_COUNTER.fetch_add(1, Ordering::Relaxed);
             let candidate = parent.join(format!(".tmp.{cache_key}.{pid}.{seq}"));
-            match fs::create_dir(&candidate) {
+            let create_res = {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::DirBuilderExt;
+                    let mut builder = fs::DirBuilder::new();
+                    builder.mode(0o700);
+                    builder.create(&candidate)
+                }
+                #[cfg(not(unix))]
+                {
+                    fs::create_dir(&candidate)
+                }
+            };
+            match create_res {
                 Ok(()) => {
                     return Ok(Self {
                         path: candidate,
@@ -610,6 +688,214 @@ fn ensure_parent_dir(path: &Path, context: &str) -> Result<(), AlignError> {
     Ok(())
 }
 
+#[cfg(unix)]
+fn is_under_temp_dir(path: &Path) -> bool {
+    let tmp = env::temp_dir();
+    if path.starts_with(&tmp) {
+        return true;
+    }
+    if let Ok(canon_tmp) = fs::canonicalize(&tmp) {
+        if path.starts_with(&canon_tmp) {
+            return true;
+        }
+        let parent = match path.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
+        };
+        if let Ok(canon_parent) = fs::canonicalize(parent) {
+            if canon_parent.starts_with(&canon_tmp) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[cfg(unix)]
+fn validate_existing_cache_dir(cache_dir: &Path) -> Result<(), AlignError> {
+    use std::os::unix::fs::MetadataExt;
+
+    let meta = match fs::symlink_metadata(cache_dir) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(source) => {
+            return Err(AlignError::Fs {
+                context: "failed to inspect LAST index cache directory".to_string(),
+                path: cache_dir.to_path_buf(),
+                source,
+            });
+        }
+    };
+
+    if is_under_temp_dir(cache_dir) {
+        if meta.file_type().is_symlink() {
+            return Err(AlignError::Fs {
+                context: "refusing to use symlink LAST index cache directory in temp dir"
+                    .to_string(),
+                path: cache_dir.to_path_buf(),
+                source: io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "LAST index cache directory in temp dir must not be a symlink",
+                ),
+            });
+        }
+        if !meta.file_type().is_dir() {
+            return Err(AlignError::Fs {
+                context: "LAST index cache directory path is not a directory".to_string(),
+                path: cache_dir.to_path_buf(),
+                source: io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "expected directory for LAST index cache",
+                ),
+            });
+        }
+        if let Some(uid) = current_unix_uid() {
+            if meta.uid() != uid {
+                return Err(AlignError::Fs {
+                    context: "refusing to use LAST index cache directory owned by another user"
+                        .to_string(),
+                    path: cache_dir.to_path_buf(),
+                    source: io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "LAST index cache directory in temp dir is owned by another user",
+                    ),
+                });
+            }
+        }
+    }
+
+    Ok(())
+}
+
+#[cfg(unix)]
+fn validate_temp_cache_dir_owner_via_probe(
+    cache_dir: &Path,
+    probe_dir: &Path,
+) -> Result<(), AlignError> {
+    use std::os::unix::fs::MetadataExt;
+
+    if !is_under_temp_dir(cache_dir) {
+        return Ok(());
+    }
+    let cache_meta = fs::symlink_metadata(cache_dir).map_err(|source| AlignError::Fs {
+        context: "failed to inspect LAST index cache directory".to_string(),
+        path: cache_dir.to_path_buf(),
+        source,
+    })?;
+    let probe_meta = fs::symlink_metadata(probe_dir).map_err(|source| AlignError::Fs {
+        context: "failed to inspect LAST index staging directory".to_string(),
+        path: probe_dir.to_path_buf(),
+        source,
+    })?;
+    if cache_meta.uid() != probe_meta.uid() {
+        return Err(AlignError::Fs {
+            context: "refusing to use LAST index cache directory owned by another user".to_string(),
+            path: cache_dir.to_path_buf(),
+            source: io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "LAST index cache directory in temp dir is owned by another user",
+            ),
+        });
+    }
+    Ok(())
+}
+
+fn create_cache_dir(cache_dir: &Path) -> Result<(), AlignError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        let mut builder = fs::DirBuilder::new();
+        builder.recursive(true).mode(0o700);
+        builder.create(cache_dir).map_err(|source| AlignError::Fs {
+            context: "failed to create LAST index cache directory".to_string(),
+            path: cache_dir.to_path_buf(),
+            source,
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        fs::create_dir_all(cache_dir).map_err(|source| AlignError::Fs {
+            context: "failed to create LAST index cache directory".to_string(),
+            path: cache_dir.to_path_buf(),
+            source,
+        })
+    }
+}
+
+fn check_cache_hit(entry_dir: &Path, final_marker: &Path) -> Result<bool, AlignError> {
+    match fs::symlink_metadata(entry_dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(AlignError::Fs {
+                    context: "refusing to use symlink LAST index cache entry".to_string(),
+                    path: entry_dir.to_path_buf(),
+                    source: io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "LAST index cache entry must not be a symlink",
+                    ),
+                });
+            }
+            if !meta.file_type().is_dir() {
+                return Err(AlignError::Fs {
+                    context: "LAST index cache entry is not a directory".to_string(),
+                    path: entry_dir.to_path_buf(),
+                    source: io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "expected directory for LAST index cache entry",
+                    ),
+                });
+            }
+            #[cfg(unix)]
+            if is_under_temp_dir(entry_dir) {
+                use std::os::unix::fs::MetadataExt;
+                if let Some(uid) = current_unix_uid() {
+                    if meta.uid() != uid {
+                        return Err(AlignError::Fs {
+                            context: "refusing to use LAST index cache entry owned by another user"
+                                .to_string(),
+                            path: entry_dir.to_path_buf(),
+                            source: io::Error::new(
+                                io::ErrorKind::PermissionDenied,
+                                "LAST index cache entry in temp dir is owned by another user",
+                            ),
+                        });
+                    }
+                }
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(source) => {
+            return Err(AlignError::Fs {
+                context: "failed to inspect LAST index cache entry".to_string(),
+                path: entry_dir.to_path_buf(),
+                source,
+            });
+        }
+    }
+
+    match fs::symlink_metadata(final_marker) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(AlignError::Fs {
+                    context: "refusing to use symlink LAST index marker".to_string(),
+                    path: final_marker.to_path_buf(),
+                    source: io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "LAST index marker must not be a symlink",
+                    ),
+                });
+            }
+            Ok(meta.file_type().is_file())
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(source) => Err(AlignError::Fs {
+            context: "failed to inspect LAST index marker".to_string(),
+            path: final_marker.to_path_buf(),
+            source,
+        }),
+    }
+}
+
 fn ensure_cached_index(
     bins: &LastBinaries,
     subject_fasta: &Path,
@@ -617,31 +903,37 @@ fn ensure_cached_index(
     cache_dir: &Path,
     cache_key: &str,
 ) -> Result<(PathBuf, bool), AlignError> {
+    #[cfg(unix)]
+    validate_existing_cache_dir(cache_dir)?;
+
     let entry_dir = cache_dir.join(cache_key);
     let final_prefix = entry_dir.join("db");
     let final_marker = entry_dir.join("db.prj");
 
-    if final_marker.is_file() {
+    if check_cache_hit(&entry_dir, &final_marker)? {
         return Ok((final_prefix, true));
     }
 
-    fs::create_dir_all(cache_dir).map_err(|source| AlignError::Fs {
-        context: "failed to create LAST index cache directory".to_string(),
-        path: cache_dir.to_path_buf(),
-        source,
-    })?;
+    create_cache_dir(cache_dir)?;
+    #[cfg(unix)]
+    validate_existing_cache_dir(cache_dir)?;
 
     let mut staged = StagedDir::create_in(cache_dir, cache_key)?;
+    #[cfg(unix)]
+    validate_temp_cache_dir_owner_via_probe(cache_dir, staged.path())?;
+
     let staged_prefix = staged.path().join("db");
     let staged_marker = staged.path().join("db.prj");
+    let staged_prefix_arg = safe_cli_path(&staged_prefix);
+    let subject_fasta_arg = safe_cli_path(subject_fasta);
 
     let output = retry_on_etxtbsy(|| {
         let mut cmd = Command::new(&bins.lastdb);
         for arg in mode.lastdb_mode_args() {
             cmd.arg(arg);
         }
-        cmd.arg(&staged_prefix)
-            .arg(subject_fasta)
+        cmd.arg(staged_prefix_arg.as_ref())
+            .arg(subject_fasta_arg.as_ref())
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -671,7 +963,7 @@ fn ensure_cached_index(
         }
         Err(source) => {
             // Concurrent builder may have populated the same content-addressed entry.
-            if final_marker.is_file() {
+            if check_cache_hit(&entry_dir, &final_marker)? {
                 Ok((final_prefix, true))
             } else {
                 Err(AlignError::Fs {
@@ -805,6 +1097,8 @@ fn run_lastal_streaming(
     })?;
 
     let cpus_str = cpus.to_string();
+    let db_prefix_arg = safe_cli_path(db_prefix);
+    let query_fasta_arg = safe_cli_path(query_fasta);
     let lastal_args_display = vec![
         "-u".to_string(),
         "0".to_string(),
@@ -813,15 +1107,15 @@ fn run_lastal_streaming(
         "BlastTab".to_string(),
         "-P".to_string(),
         cpus_str.clone(),
-        db_prefix.to_string_lossy().into_owned(),
-        query_fasta.to_string_lossy().into_owned(),
+        db_prefix_arg.to_string_lossy().into_owned(),
+        query_fasta_arg.to_string_lossy().into_owned(),
     ];
 
     let mut child = retry_on_etxtbsy(|| {
         Command::new(&bins.lastal)
             .args(["-u", "0", "-i1M", "-f", "BlastTab", "-P", &cpus_str])
-            .arg(db_prefix)
-            .arg(query_fasta)
+            .arg(db_prefix_arg.as_ref())
+            .arg(query_fasta_arg.as_ref())
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -928,8 +1222,12 @@ pub fn run_last_align(config: &AlignConfig) -> Result<AlignOutput, AlignError> {
         .iter()
         .map(|s| (*s).to_string())
         .collect();
-    lastdb_args.push(db_prefix.to_string_lossy().into_owned());
-    lastdb_args.push(config.subject_fasta.to_string_lossy().into_owned());
+    lastdb_args.push(safe_cli_path(&db_prefix).to_string_lossy().into_owned());
+    lastdb_args.push(
+        safe_cli_path(&config.subject_fasta)
+            .to_string_lossy()
+            .into_owned(),
+    );
 
     let (output_path, lastal_args) = run_lastal_streaming(
         &bins,
@@ -1050,6 +1348,52 @@ mod tests {
         fn flush(&mut self) -> io::Result<()> {
             Ok(())
         }
+    }
+
+    #[test]
+    fn safe_cli_path_prefixes_only_relative_leading_dash_paths() {
+        assert_eq!(
+            safe_cli_path(Path::new("-spA.pep")).as_ref(),
+            Path::new("./-spA.pep")
+        );
+        assert_eq!(
+            safe_cli_path(Path::new("-cache/key/db")).as_ref(),
+            Path::new("./-cache/key/db")
+        );
+        assert_eq!(safe_cli_path(Path::new("-")).as_ref(), Path::new("./-"));
+        assert_eq!(
+            safe_cli_path(Path::new("./-spA.pep")).as_ref(),
+            Path::new("./-spA.pep")
+        );
+        assert_eq!(
+            safe_cli_path(Path::new("spA.pep")).as_ref(),
+            Path::new("spA.pep")
+        );
+        assert_eq!(
+            safe_cli_path(Path::new("/tmp/-spA.pep")).as_ref(),
+            Path::new("/tmp/-spA.pep")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_default_cache_dir_scopes_temp_fallback_per_user() {
+        let tmp = env::temp_dir();
+        let resolved = resolve_default_cache_dir(None, None, None, tmp.clone());
+        let bare = tmp.join("synten-last-index");
+        assert_ne!(
+            resolved, bare,
+            "Unix fallback must not return bare shared temp path {bare:?}"
+        );
+        let name = resolved
+            .file_name()
+            .expect("cache dir filename")
+            .to_string_lossy();
+        assert!(
+            name.starts_with("synten-last-index-") && name.len() > "synten-last-index-".len(),
+            "expected user-scoped temp fallback name, got: {name}"
+        );
+        assert_eq!(resolved.parent(), Some(tmp.as_path()));
     }
 
     #[cfg(unix)]

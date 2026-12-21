@@ -828,3 +828,137 @@ fn quota_supports_custom_bip_solver_empty_anchors_and_compressed_path_naming() {
         std::path::PathBuf::from("out/A.B.lifted.1x2.anchors")
     );
 }
+
+#[test]
+fn pure_rust_bip_solver_handles_large_u64_weights_without_overflow_or_unsound_pruning() {
+    let solver = PureRustBipSolver;
+
+    // 1) Weights near u64::MAX / 2: sum of all 3 undecided weights exceeds u64::MAX,
+    //    which must not overflow/panic while still returning the exact optimum {0, 2}.
+    let half = u64::MAX / 2;
+    let near_max = BipProblem {
+        weights: vec![half, half, half],
+        constraints: vec![
+            BipConstraint {
+                vars: vec![0, 1],
+                cap: 1,
+            },
+            BipConstraint {
+                vars: vec![1, 2],
+                cap: 1,
+            },
+        ],
+    };
+    let sol_near_max = solver.solve(&near_max).expect("solve near u64::MAX / 2");
+    assert_solution_feasible(&near_max, &sol_near_max.selected, sol_near_max.objective);
+    assert_eq!(sol_near_max.selected, vec![0, 2]);
+    assert_eq!(sol_near_max.objective, half * 2);
+
+    // Asymmetric weights near u64::MAX / 2 where selecting {0, 2} beats {1} and tests exact comparison.
+    let near_max_asym = BipProblem {
+        weights: vec![half, half - 1, half - 2],
+        constraints: vec![
+            BipConstraint {
+                vars: vec![0, 1],
+                cap: 1,
+            },
+            BipConstraint {
+                vars: vec![1, 2],
+                cap: 1,
+            },
+        ],
+    };
+    let sol_asym = solver
+        .solve(&near_max_asym)
+        .expect("solve asymmetric near u64::MAX / 2");
+    assert_solution_feasible(&near_max_asym, &sol_asym.selected, sol_asym.objective);
+    assert_eq!(sol_asym.selected, vec![0, 2]);
+    assert_eq!(sol_asym.objective, half + (half - 2));
+
+    // Saturating objective when feasible selection itself exceeds u64::MAX: must not panic.
+    let saturating = BipProblem {
+        weights: vec![half, half, half, half],
+        constraints: vec![
+            BipConstraint {
+                vars: vec![0, 1, 2],
+                cap: 2,
+            },
+            BipConstraint {
+                vars: vec![2, 3],
+                cap: 2,
+            },
+        ],
+    };
+    let sol_sat = solver
+        .solve(&saturating)
+        .expect("solve saturating large weights");
+    assert_eq!(sol_sat.objective, u64::MAX);
+    assert!(sol_sat.selected.len() >= 3);
+
+    // 2) Weights around 1e13..1e14 where f64 ULP > 1e-7 (~0.002..0.016):
+    //    fractional LP relaxation (odd 5-cycle + conflicting edges) must NOT unsoundly prune
+    //    the optimal branch when comparing 1-unit weight differences.
+    let base: u64 = 100_000_000_000_000; // 1e14, f64 ULP = 1/64 = 0.015625 >> 1e-7
+    let cycle5 = BipProblem {
+        weights: vec![base + 1, base + 4, base + 2, base + 5, base + 3],
+        constraints: vec![
+            BipConstraint {
+                vars: vec![0, 1],
+                cap: 1,
+            },
+            BipConstraint {
+                vars: vec![1, 2],
+                cap: 1,
+            },
+            BipConstraint {
+                vars: vec![2, 3],
+                cap: 1,
+            },
+            BipConstraint {
+                vars: vec![3, 4],
+                cap: 1,
+            },
+            BipConstraint {
+                vars: vec![4, 0],
+                cap: 1,
+            },
+        ],
+    };
+    let expected_cycle5 = brute_force_optimum(&cycle5);
+    let sol_cycle5 = solver.solve(&cycle5).expect("solve 1e14 5-cycle");
+    assert_solution_feasible(&cycle5, &sol_cycle5.selected, sol_cycle5.objective);
+    assert_eq!(sol_cycle5.objective, expected_cycle5);
+    assert_eq!(sol_cycle5.selected, vec![1, 3]);
+
+    // Additional randomized 1e13-scale instances checked against exact brute-force oracle.
+    let mut rng = Rng(0x1E13_5EED_9876_5432);
+    for case in 0..20 {
+        let n = 6 + rng.gen_range(5);
+        let m = 4 + rng.gen_range(8);
+        let weights: Vec<u64> = (0..n)
+            .map(|_| 10_000_000_000_000u64 + (rng.gen_range(50) as u64))
+            .collect();
+        let mut constraints = Vec::with_capacity(m);
+        for _ in 0..m {
+            let k = 2 + rng.gen_range(n.min(4) - 1);
+            let mut vars = Vec::with_capacity(k);
+            for _ in 0..k {
+                vars.push(rng.gen_range(n));
+            }
+            let cap = 1 + (rng.gen_range(2) as u32);
+            constraints.push(BipConstraint { vars, cap });
+        }
+        let problem = BipProblem {
+            weights,
+            constraints,
+        };
+        let expected = brute_force_optimum(&problem);
+        let sol = solver.solve(&problem).expect("solve 1e13 random BIP");
+        assert_solution_feasible(&problem, &sol.selected, sol.objective);
+        assert_eq!(
+            sol.objective, expected,
+            "1e13 case {case}: objective {} != exact optimum {expected}",
+            sol.objective
+        );
+    }
+}
