@@ -1087,3 +1087,144 @@ exit 0"#,
         "expected empty cache dir after IncompleteIndex"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn cli_ortholog_validates_beds_and_symlinked_self_quota_before_invoking_last() {
+    use std::os::unix::fs::symlink;
+
+    let dir = TempDir::new().expect("tempdir");
+    let bin_dir = dir.path().join("sentinel_bin");
+    let cache_dir = dir.path().join("cache");
+    fs::create_dir_all(&bin_dir).unwrap();
+
+    let invoked_log = dir.path().join("last_invoked.log");
+    let golden = common::fixture_dir("cross_small");
+    install_mock_last(&bin_dir, "1655", &invoked_log, &golden.join("A.B.last"));
+
+    // 1) Missing BED file must fail BEFORE invoking lastdb/lastal.
+    let miss_dir = dir.path().join("missing_bed");
+    fs::create_dir_all(&miss_dir).unwrap();
+    fs::write(miss_dir.join("A.pep"), ">A1\nMKT\n").unwrap();
+    fs::write(miss_dir.join("B.pep"), ">B1\nMKT\n").unwrap();
+    common::copy_fixture_files("cross_small", &["B.bed"], &miss_dir);
+
+    let out_miss = common::synten_cmd(&miss_dir)
+        .args(["ortholog", "A", "B", "--dbtype", "prot", "--last-dir"])
+        .arg(&bin_dir)
+        .args(["--cache-dir"])
+        .arg(&cache_dir)
+        .output()
+        .expect("run missing bed");
+    assert_eq!(out_miss.status.code(), Some(1));
+    assert!(
+        !invoked_log.exists(),
+        "missing BED must fail before invoking lastdb/lastal"
+    );
+
+    // 2) Symlinked self-comparison (A.bed & B.bed -> S.bed) with asymmetric --quota 1:2
+    //    must exit 2 BEFORE invoking lastdb/lastal.
+    let sym_dir = dir.path().join("symlink_self");
+    fs::create_dir_all(&sym_dir).unwrap();
+    common::copy_fixture_files("self_small", &["S.bed"], &sym_dir);
+    symlink(sym_dir.join("S.bed"), sym_dir.join("A.bed")).unwrap();
+    symlink(sym_dir.join("S.bed"), sym_dir.join("B.bed")).unwrap();
+    fs::write(sym_dir.join("A.pep"), ">S1\nMKT\n").unwrap();
+    fs::write(sym_dir.join("B.pep"), ">S1\nMKT\n").unwrap();
+
+    let out_sym = common::synten_cmd(&sym_dir)
+        .args([
+            "ortholog",
+            "A",
+            "B",
+            "--dbtype",
+            "prot",
+            "--quota",
+            "1:2",
+            "--last-dir",
+        ])
+        .arg(&bin_dir)
+        .args(["--cache-dir"])
+        .arg(&cache_dir)
+        .output()
+        .expect("run symlinked self asymmetric quota");
+    assert_eq!(
+        out_sym.status.code(),
+        Some(2),
+        "symlinked self-comparison with --quota 1:2 must exit 2, stderr: {}",
+        String::from_utf8_lossy(&out_sym.stderr)
+    );
+    assert!(
+        !invoked_log.exists(),
+        "asymmetric self-quota on symlinked BEDs must fail before invoking lastdb/lastal"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn cli_force_align_removes_stale_sibling_last_file_across_codec_switch() {
+    let dir = TempDir::new().expect("tempdir");
+    let bin_dir = dir.path().join("mock_bin");
+    let cache_dir = dir.path().join("cache");
+    fs::create_dir_all(&bin_dir).unwrap();
+
+    let log_file = dir.path().join("last.log");
+    let golden = common::fixture_dir("cross_small");
+    install_mock_last(&bin_dir, "1655", &log_file, &golden.join("A.B.last"));
+
+    common::copy_fixture_files("cross_small", &["A.bed", "B.bed"], dir.path());
+    fs::write(dir.path().join("A.pep"), ">A1g01\nMKTLL\n").unwrap();
+    fs::write(dir.path().join("B.pep"), ">B1g01\nMKTLL\n").unwrap();
+
+    // Seed a stale empty plain A.B.last alongside a stale empty A.B.last.gz.
+    let stale_plain = dir.path().join("A.B.last");
+    let stale_gz = dir.path().join("A.B.last.gz");
+    fs::write(&stale_plain, "").unwrap();
+    fs::write(&stale_gz, "").unwrap();
+
+    // Canonical --force-align writes A.B.last.zst and removes stale sibling plain/.gz files.
+    let out_force = common::synten_cmd(dir.path())
+        .args([
+            "ortholog",
+            "A",
+            "B",
+            "--dbtype",
+            "prot",
+            "--force-align",
+            "--last-dir",
+        ])
+        .arg(&bin_dir)
+        .args(["--cache-dir"])
+        .arg(&cache_dir)
+        .output()
+        .expect("run force-align auto zst");
+    assert!(
+        out_force.status.success(),
+        "force-align failed: {}",
+        String::from_utf8_lossy(&out_force.stderr)
+    );
+    assert!(dir.path().join("A.B.last.zst").is_file());
+    assert!(
+        !stale_plain.exists(),
+        "stale plain A.B.last must be removed after --force-align writes A.B.last.zst"
+    );
+    assert!(
+        !stale_gz.exists(),
+        "stale A.B.last.gz must be removed after --force-align writes A.B.last.zst"
+    );
+
+    // Subsequent offline run (PATH="", no --force-align) picks up A.B.last.zst and matches golden.
+    let out_offline = common::synten_cmd(dir.path())
+        .args(["ortholog", "A", "B"])
+        .output()
+        .expect("run subsequent offline ortholog");
+    assert!(
+        out_offline.status.success(),
+        "subsequent offline run failed: {}",
+        String::from_utf8_lossy(&out_offline.stderr)
+    );
+    assert_eq!(
+        fs::read_to_string(dir.path().join("A.B.anchors")).unwrap(),
+        fs::read_to_string(golden.join("A.B.anchors")).unwrap()
+    );
+}

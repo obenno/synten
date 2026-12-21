@@ -366,52 +366,59 @@ fn screen_filters_by_seqids_seqpairs_minsize_and_minspan() {
 
 #[test]
 fn screen_enforces_self_intrabound_and_zero_disables_it() {
-    let fx = fixtures_dir().join("self_small");
-    let bed = BedIndex::from_path(fx.join("S.bed"), BedParseOptions::default()).expect("S.bed");
+    // Build a synthetic BED with 420 genes on Chr1 (ranks 0..=419) and 5 genes on Chr2.
+    let mut lines = Vec::with_capacity(425);
+    for i in 0..420u32 {
+        lines.push(format!("Chr1\t{}\t{}\tG1_{i:03}", i * 100, (i + 1) * 100));
+    }
+    for i in 0..5u32 {
+        lines.push(format!("Chr2\t{}\t{}\tG2_{i:03}", i * 100, (i + 1) * 100));
+    }
+    let line_refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+    let bed = bed_from_lines(&line_refs);
 
-    // Block A: same-chr Chr1 ranks [0, 3] vs [296, 299] -> b_max - a_min + 1 = 299 - 0 + 1 = 300 (kept at 300)
-    let b_exact_300 = SyntenyBlock::new(vec![
-        Anchor {
-            query: "S1g000".to_string(),
-            subject: "S1g296".to_string(),
-            score: AnchorScore::scanned(500),
-        },
-        Anchor {
-            query: "S1g003".to_string(),
-            subject: "S1g299".to_string(),
-            score: AnchorScore::scanned(500),
-        },
-    ]);
-    // Block B: same-chr Chr1 ranks [0, 3] vs [295, 298] -> b_max - a_min + 1 = 298 - 0 + 1 = 299 (dropped at 300)
-    let b_299 = SyntenyBlock::new(vec![
-        Anchor {
-            query: "S1g000".to_string(),
-            subject: "S1g295".to_string(),
-            score: AnchorScore::scanned(500),
-        },
-        Anchor {
-            query: "S1g003".to_string(),
-            subject: "S1g298".to_string(),
-            score: AnchorScore::scanned(500),
-        },
-    ]);
-    // Block C: inter-chr Chr1 vs Chr2 (always kept regardless of intrabound)
-    let b_inter = SyntenyBlock::new(vec![
-        Anchor {
-            query: "S1g000".to_string(),
-            subject: "S2g000".to_string(),
-            score: AnchorScore::scanned(500),
-        },
-        Anchor {
-            query: "S1g001".to_string(),
-            subject: "S2g001".to_string(),
-            score: AnchorScore::scanned(500),
-        },
-    ]);
+    let mk_block = |q0: &str, s0: &str, q1: &str, s1: &str| {
+        SyntenyBlock::new(vec![
+            Anchor {
+                query: q0.to_string(),
+                subject: s0.to_string(),
+                score: AnchorScore::scanned(500),
+            },
+            Anchor {
+                query: q1.to_string(),
+                subject: s1.to_string(),
+                score: AnchorScore::scanned(500),
+            },
+        ])
+    };
 
-    let input = vec![b_exact_300, b_299, b_inter];
+    // 1) Overlapping identical self-diagonal block [0, 400] vs [0, 400]: gap = 0 < 300 (dropped).
+    let b_self_diag = mk_block("G1_000", "G1_000", "G1_400", "G1_400");
+    // 2) Near-diagonal shifted overlapping block [0, 400] vs [5, 405]: gap = 0 < 300 (dropped).
+    let b_near_diag = mk_block("G1_000", "G1_005", "G1_400", "G1_405");
+    // 3) Reversed overlapping block [5, 405] vs [0, 400]: gap = 0 < 300 (dropped).
+    let b_rev_overlap = mk_block("G1_005", "G1_000", "G1_405", "G1_400");
+    // 4) Disjoint below intrabound: [0, 3] vs [302, 305] -> gap = 302 - 3 = 299 < 300 (dropped).
+    let b_gap_299 = mk_block("G1_000", "G1_302", "G1_003", "G1_305");
+    // 5) Disjoint at exact intrabound: [0, 3] vs [303, 306] -> gap = 303 - 3 = 300 >= 300 (kept).
+    let b_gap_300 = mk_block("G1_000", "G1_303", "G1_003", "G1_306");
+    // 6) Disjoint above intrabound: [0, 3] vs [304, 307] -> gap = 304 - 3 = 301 >= 300 (kept).
+    let b_gap_301 = mk_block("G1_000", "G1_304", "G1_003", "G1_307");
+    // 7) Inter-chromosome Chr1 vs Chr2 (always kept regardless of intrabound).
+    let b_inter = mk_block("G1_000", "G2_000", "G1_001", "G2_001");
 
-    // Self with default intrabound=300: keeps exact 300 and inter-chr, drops 299.
+    let input = vec![
+        b_self_diag,
+        b_near_diag,
+        b_rev_overlap,
+        b_gap_299,
+        b_gap_300,
+        b_gap_301,
+        b_inter,
+    ];
+
+    // Self with default intrabound=300: drops identical/shifted/reversed overlaps & gap=299;
+    // retains gap=300, gap=301, and inter-chr.
     let res_self = screen_blocks(
         &input,
         &bed,
@@ -423,11 +430,12 @@ fn screen_enforces_self_intrabound_and_zero_disables_it() {
         },
     )
     .expect("self screen");
-    assert_eq!(res_self.retained_block_count, 2);
-    assert_eq!(res_self.blocks[0].anchors[0].subject, "S1g296");
-    assert_eq!(res_self.blocks[1].anchors[0].subject, "S2g000");
+    assert_eq!(res_self.retained_block_count, 3);
+    assert_eq!(res_self.blocks[0].anchors[0].subject, "G1_303");
+    assert_eq!(res_self.blocks[1].anchors[0].subject, "G1_304");
+    assert_eq!(res_self.blocks[2].anchors[0].subject, "G2_000");
 
-    // Self with intrabound=0: disables intrabound filter, keeps all 3.
+    // Self with intrabound=0: disables intrabound filter, keeps all 7.
     let res_disabled = screen_blocks(
         &input,
         &bed,
@@ -439,9 +447,9 @@ fn screen_enforces_self_intrabound_and_zero_disables_it() {
         },
     )
     .expect("self screen intrabound=0");
-    assert_eq!(res_disabled.retained_block_count, 3);
+    assert_eq!(res_disabled.retained_block_count, 7);
 
-    // Self with --seqpairs Chr2:Chr1 matches folded (Chr1, Chr2) symmetrically.
+    // Self with --seqpairs Chr2:Chr1 matches folded (Chr1, Chr2) symmetrically via HashSet lookup.
     let res_sym_pair = screen_blocks(
         &input,
         &bed,
@@ -454,9 +462,9 @@ fn screen_enforces_self_intrabound_and_zero_disables_it() {
     )
     .expect("self symmetric seqpairs");
     assert_eq!(res_sym_pair.retained_block_count, 1);
-    assert_eq!(res_sym_pair.blocks[0].anchors[0].subject, "S2g000");
+    assert_eq!(res_sym_pair.blocks[0].anchors[0].subject, "G2_000");
 
-    // Non-self does not drop same-chr-name block even when range_dist < 300.
+    // Non-self does not drop same-chr-name blocks even when interval distance < 300.
     let res_cross = screen_blocks(
         &input,
         &bed,
@@ -468,7 +476,7 @@ fn screen_enforces_self_intrabound_and_zero_disables_it() {
         },
     )
     .expect("non-self screen");
-    assert_eq!(res_cross.retained_block_count, 3);
+    assert_eq!(res_cross.retained_block_count, 7);
 }
 
 #[test]
@@ -869,16 +877,9 @@ fn cli_depth_nested_and_flat_aliases_cross_self_and_depthfile() {
         dir.path(),
     );
 
-    // 1) Nested `synteny depth` with --depthfile and --histogram no-op.
+    // 1) Nested `synteny depth` with --depthfile.
     let out = synten_cmd(dir.path())
-        .args([
-            "synteny",
-            "depth",
-            "A.B.anchors",
-            "--depthfile",
-            "A.depth",
-            "--histogram",
-        ])
+        .args(["synteny", "depth", "A.B.anchors", "--depthfile", "A.depth"])
         .output()
         .expect("run synteny depth");
     assert!(
@@ -897,6 +898,13 @@ fn cli_depth_nested_and_flat_aliases_cross_self_and_depthfile() {
         .collect();
     assert_eq!(depth_lines.len(), 41);
     assert_eq!(depth_lines[0], "A1g01\t2");
+
+    // Unspecified `--histogram` flag must be rejected with exit code 2.
+    let out_hist = synten_cmd(dir.path())
+        .args(["synteny", "depth", "A.B.anchors", "--histogram"])
+        .output()
+        .expect("run synteny depth --histogram");
+    assert_eq!(out_hist.status.code(), Some(2));
 
     // 2) Flat alias `depth` on self_small auto-detects self and accepts --depth-file alias.
     let self_dir = TempDir::new().expect("self tempdir");
@@ -1001,5 +1009,33 @@ fn report_subcommands_transparently_read_zstd_compressed_anchors() {
     assert_eq!(
         fs::read_to_string(dir.path().join("A.B.simple")).expect("read A.B.simple"),
         expected
+    );
+}
+
+#[test]
+fn write_depth_file_rejects_mismatched_bed_and_depth_lengths() {
+    let dir = TempDir::new().expect("tempdir");
+    let bed = bed_from_lines(&["Chr1\t0\t100\tG1", "Chr1\t100\t200\tG2"]);
+    let mismatched = synten::report::GenomeDepth {
+        total_genes: 1,
+        depth_counts: BTreeMap::from([(0, 1)]),
+        peak_depth: 0,
+        per_gene_depths: vec![0],
+    };
+    let out_path = dir.path().join("bad.depth");
+    let err = write_depth_file(&out_path, &bed, &mismatched).expect_err("length mismatch");
+    assert!(
+        matches!(
+            err,
+            ReportError::DepthLengthMismatch {
+                bed_len: 2,
+                depth_len: 1
+            }
+        ),
+        "unexpected error: {err:?}"
+    );
+    assert!(
+        !out_path.exists(),
+        "mismatched write_depth_file must not create output file"
     );
 }

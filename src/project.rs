@@ -9,8 +9,9 @@ use thiserror::Error;
 
 use crate::filter::normalize_gene_id;
 use crate::io::{
-    BedIndex, BlastTabReader, CompressionCodec, IoError, SyntenyBlock, create_writer, open_reader,
-    read_anchors, strip_compression_ext,
+    BedIndex, BlastTabReader, CompressionCodec, IoError, StagedTempFile, SyntenyBlock,
+    create_writer, open_reader, paths_match, read_anchors, rebase_filename_to_dir,
+    strip_anchors_ext, strip_compression_ext, wrap_writer,
 };
 
 /// Default maximum number of projected non-overlapping tracks (`--iter`).
@@ -86,7 +87,6 @@ pub struct McscanResult {
 
 /// One 1D interval candidate derived from a [`SyntenyBlock`] projected onto the pivot BED.
 struct CandidateRange {
-    block_id: usize,
     start: u32,
     end: u32,
     score: u64,
@@ -99,7 +99,6 @@ struct CandidateRange {
 /// Implements JCVI's `get_best_pair` (highest `anchor.score.value` per pivot gene, first wins
 /// on exact score ties) and tip clipping (`qmax - qmin >= 2 * nm` clips `nm / 2` off each end).
 fn build_candidate_range<'a, I>(
-    block_id: usize,
     bed: &BedIndex,
     nm: u32,
     directed_pairs: I,
@@ -151,7 +150,6 @@ where
     };
 
     Some(CandidateRange {
-        block_id,
         start,
         end,
         score: pairs.len() as u64,
@@ -220,7 +218,7 @@ pub fn project_tracks(
     config.validate()?;
 
     let mut candidates: Vec<CandidateRange> = Vec::with_capacity(blocks.len());
-    for (block_id, block) in blocks.iter().enumerate() {
+    for block in blocks {
         if block.anchors.is_empty() {
             continue;
         }
@@ -232,7 +230,7 @@ pub fn project_tracks(
                 .anchors
                 .iter()
                 .map(|a| (a.query.as_str(), a.subject.as_str(), a.score.value));
-            if let Some(range) = build_candidate_range(block_id, bed, config.nm, iter) {
+            if let Some(range) = build_candidate_range(bed, config.nm, iter) {
                 candidates.push(range);
             }
         }
@@ -241,7 +239,7 @@ pub fn project_tracks(
                 .anchors
                 .iter()
                 .map(|a| (a.subject.as_str(), a.query.as_str(), a.score.value));
-            if let Some(range) = build_candidate_range(block_id, bed, config.nm, iter) {
+            if let Some(range) = build_candidate_range(bed, config.nm, iter) {
                 candidates.push(range);
             }
         }
@@ -261,11 +259,12 @@ pub fn project_tracks(
         }
 
         let mut track_slots: Vec<Option<String>> = vec![None; bed.len()];
-        let mut used_block_ids: HashSet<usize> = HashSet::with_capacity(picked_local.len());
+        let mut used_candidates: HashSet<usize> = HashSet::with_capacity(picked_local.len());
 
         for local_idx in picked_local {
-            let range = active_refs[local_idx];
-            used_block_ids.insert(range.block_id);
+            let cand_idx = active_indices[local_idx];
+            used_candidates.insert(cand_idx);
+            let range = &candidates[cand_idx];
             for (rank, partner) in &range.pairs {
                 if track_slots[*rank].is_none() {
                     track_slots[*rank] = Some(partner.clone());
@@ -275,7 +274,7 @@ pub fn project_tracks(
         }
 
         tracks.push(track_slots);
-        active_indices.retain(|&idx| !used_block_ids.contains(&candidates[idx].block_id));
+        active_indices.retain(|idx| !used_candidates.contains(idx));
     }
 
     let stats = McscanStats {
@@ -311,21 +310,9 @@ pub fn write_blocks<W: Write>(
 
 /// Computes the default `<anchors_prefix>.blocks` output path for `synteny mcscan`.
 pub fn default_blocks_path(anchors_path: &Path, out_dir: Option<&Path>) -> PathBuf {
-    let stripped = strip_compression_ext(anchors_path);
-    let mut base = if stripped.extension().and_then(|e| e.to_str()) == Some("anchors") {
-        stripped.with_extension("").into_os_string()
-    } else {
-        stripped.into_os_string()
-    };
+    let mut base = strip_anchors_ext(anchors_path).into_os_string();
     base.push(".blocks");
-    let default_path = PathBuf::from(base);
-    match out_dir {
-        Some(dir) => match default_path.file_name() {
-            Some(name) => dir.join(name),
-            None => default_path,
-        },
-        None => default_path,
-    }
+    rebase_filename_to_dir(PathBuf::from(base), out_dir)
 }
 
 /// Runs `synteny mcscan` from an `.anchors` file and writes the resulting `.blocks` table.
@@ -508,14 +495,7 @@ pub fn write_cscore<W: Write>(writer: &mut W, pairs: &[RbhPair]) -> io::Result<(
 pub fn default_cscore_path(blast_path: &Path, out_dir: Option<&Path>) -> PathBuf {
     let mut os = strip_compression_ext(blast_path).into_os_string();
     os.push(".cscore");
-    let default_path = PathBuf::from(os);
-    match out_dir {
-        Some(dir) => match default_path.file_name() {
-            Some(name) => dir.join(name),
-            None => default_path,
-        },
-        None => default_path,
-    }
+    rebase_filename_to_dir(PathBuf::from(os), out_dir)
 }
 
 /// Runs 2-pass streaming `cscore` extraction on a `BlastTab` file (plain, `.zst`, or `.gz`)
@@ -548,15 +528,12 @@ pub struct OrthologStats {
     pub gap_rows: usize,
 }
 
-/// Recruits strict RBH pairs into empty (`.`) **Projection Slots** of a `.blocks` stream,
-/// tagging each **Recruited Ortholog** with a trailing `'` (`<gene>'`).
-///
-/// Existing non-gap syntenic partners are always preserved verbatim.
-pub fn make_ortholog_streams<RB: BufRead, RR: BufRead, W: Write>(
-    blocks_reader: RB,
-    rbh_reader: RR,
-    writer: &mut W,
-) -> io::Result<OrthologStats> {
+enum StreamIoError {
+    Read(io::Error),
+    Write(io::Error),
+}
+
+fn load_rbh_map<RR: BufRead>(rbh_reader: RR) -> io::Result<HashMap<String, String>> {
     let mut rbh: HashMap<String, String> = HashMap::new();
     for line_res in rbh_reader.lines() {
         let line = line_res?;
@@ -573,10 +550,17 @@ pub fn make_ortholog_streams<RB: BufRead, RR: BufRead, W: Write>(
             rbh.insert(s.to_string(), q.to_string());
         }
     }
+    Ok(rbh)
+}
 
+fn recruit_blocks_stream<RB: BufRead, W: Write>(
+    blocks_reader: RB,
+    rbh: &HashMap<String, String>,
+    writer: &mut W,
+) -> Result<OrthologStats, StreamIoError> {
     let mut stats = OrthologStats::default();
     for line_res in blocks_reader.lines() {
-        let line = line_res?;
+        let line = line_res.map_err(StreamIoError::Read)?;
         let trimmed = line.trim_end_matches(['\r', '\n']);
         if trimmed.trim().is_empty() {
             continue;
@@ -586,50 +570,107 @@ pub fn make_ortholog_streams<RB: BufRead, RR: BufRead, W: Write>(
         let mut cols = trimmed.split('\t');
         let pivot = cols.next().unwrap_or("");
         let first_slot = cols.next().unwrap_or(".");
-        let rest: Vec<&str> = cols.collect();
 
         if first_slot == "." {
             if let Some(partner) = rbh.get(pivot) {
                 stats.recruited_rows += 1;
-                write!(writer, "{pivot}\t{partner}'")?;
+                write!(writer, "{pivot}\t{partner}'").map_err(StreamIoError::Write)?;
             } else {
                 stats.gap_rows += 1;
-                write!(writer, "{pivot}\t.")?;
+                write!(writer, "{pivot}\t.").map_err(StreamIoError::Write)?;
             }
         } else {
             stats.syntenic_rows += 1;
-            write!(writer, "{pivot}\t{first_slot}")?;
+            write!(writer, "{pivot}\t{first_slot}").map_err(StreamIoError::Write)?;
         }
 
-        for extra in rest {
-            write!(writer, "\t{extra}")?;
+        for extra in cols {
+            write!(writer, "\t{extra}").map_err(StreamIoError::Write)?;
         }
-        writeln!(writer)?;
+        writeln!(writer).map_err(StreamIoError::Write)?;
     }
 
     Ok(stats)
 }
 
+/// Recruits strict RBH pairs into empty (`.`) **Projection Slots** of a `.blocks` stream,
+/// tagging each **Recruited Ortholog** with a trailing `'` (`<gene>'`).
+///
+/// Existing non-gap syntenic partners are always preserved verbatim.
+pub fn make_ortholog_streams<RB: BufRead, RR: BufRead, W: Write>(
+    blocks_reader: RB,
+    rbh_reader: RR,
+    writer: &mut W,
+) -> io::Result<OrthologStats> {
+    let rbh = load_rbh_map(rbh_reader)?;
+    recruit_blocks_stream(blocks_reader, &rbh, writer).map_err(|err| match err {
+        StreamIoError::Read(e) | StreamIoError::Write(e) => e,
+    })
+}
+
 /// Reads a `.blocks` file and a strict `.rbh` file (plain, `.zst`, or `.gz`), recruits RBH
-/// partners into empty `.` slots as `<gene>'`, and writes the `.ortholog` table to `output_path`.
+/// partners into empty `.` slots as `<gene>'`, and atomically writes the `.ortholog` table to
+/// `output_path`.
 pub fn make_ortholog(
     blocks_path: &Path,
     rbh_path: &Path,
     output_path: &Path,
 ) -> Result<OrthologStats, ProjectError> {
-    let blocks_reader = open_reader(blocks_path)?;
+    if paths_match(output_path, blocks_path) || paths_match(output_path, rbh_path) {
+        return Err(IoError::WriteFile {
+            path: output_path.to_path_buf(),
+            source: io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "ortholog output path must not match input blocks or RBH path",
+            ),
+        }
+        .into());
+    }
+
+    // Load RBH map completely before opening blocks or creating staged output.
     let rbh_reader = open_reader(rbh_path)?;
-    let mut writer = create_writer(output_path, CompressionCodec::None)?;
-    let stats =
-        make_ortholog_streams(blocks_reader, rbh_reader, &mut writer).map_err(|source| {
+    let rbh = load_rbh_map(rbh_reader).map_err(|source| IoError::ReadFile {
+        path: rbh_path.to_path_buf(),
+        source,
+    })?;
+
+    let blocks_reader = open_reader(blocks_path)?;
+
+    let (staged, file) =
+        StagedTempFile::create_sibling(output_path, "ortholog").map_err(|source| {
             IoError::WriteFile {
                 path: output_path.to_path_buf(),
                 source,
             }
         })?;
-    writer.finish().map_err(|source| IoError::WriteFile {
+    let mut writer =
+        wrap_writer(file, CompressionCodec::None).map_err(|source| IoError::WriteFile {
+            path: output_path.to_path_buf(),
+            source,
+        })?;
+
+    let stats =
+        recruit_blocks_stream(blocks_reader, &rbh, &mut writer).map_err(|err| match err {
+            StreamIoError::Read(source) => IoError::ReadFile {
+                path: blocks_path.to_path_buf(),
+                source,
+            },
+            StreamIoError::Write(source) => IoError::WriteFile {
+                path: output_path.to_path_buf(),
+                source,
+            },
+        })?;
+
+    let file = writer.finish().map_err(|source| IoError::WriteFile {
         path: output_path.to_path_buf(),
         source,
     })?;
+    drop(file);
+
+    staged.commit().map_err(|source| IoError::WriteFile {
+        path: output_path.to_path_buf(),
+        source,
+    })?;
+
     Ok(stats)
 }

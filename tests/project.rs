@@ -242,17 +242,123 @@ fn mcscan_self_block_mirroring_and_single_use_across_tracks() {
     );
 
     // Overlapping self-block mirror: (S0,S2), (S2,S4) -> forward [0,2] and mirror [2,4] touch at 2!
-    // Strict non-overlap picks only one direction in Track 1, and removing shared block_id 0
-    // ensures the mirror is NOT emitted in Track 2.
+    // Strict non-overlap picks one direction in Track 1; removing by candidate index (not shared
+    // block_id) retains the unplaced half for Track 2 when --iter > 1 (or 1 track when --iter = 1).
     let overlapping_self = vec![make_block(&[
         ("S0", "S2", 500, false),
         ("S2", "S4", 510, false),
     ])];
     let res_ov = project_tracks(&bed, &overlapping_self, &McscanConfig::default()).unwrap();
-    assert_eq!(res_ov.tracks.len(), 1);
+    assert_eq!(res_ov.tracks.len(), 2);
+    let res_ov_iter1 = project_tracks(
+        &bed,
+        &overlapping_self,
+        &McscanConfig {
+            iter: 1,
+            nm: DEFAULT_NM,
+        },
+    )
+    .unwrap();
+    assert_eq!(res_ov_iter1.tracks.len(), 1);
 
     // Unused Cursor import check suppressed cleanly if not needed yet:
     let _ = Cursor::new(Vec::<u8>::new());
+}
+
+#[test]
+fn mcscan_wgd_self_block_retains_unplaced_forward_half_for_track_two() {
+    // Exact WGD self-comparison scenario:
+    // - Chr1[0..15] (15 genes), Chr2[0..10] (10 genes), Chr3[0..15] (15 genes)
+    // - Block 0: Chr1[0..10] <-> Chr2[0..10] (weight 10)
+    // - Block 1: Chr1[0..15] <-> Chr3[0..15] (weight 15)
+    // Track 1: On Chr1, Block 1 forward (weight 15) beats Block 0 forward (weight 10).
+    //          On Chr2, Block 0 mirror (Chr2 -> Chr1, weight 10) wins.
+    //          On Chr3, Block 1 mirror (Chr3 -> Chr1, weight 15) wins.
+    // Track 2: Block 0's unplaced forward half (Chr1[0..10] -> Chr2[0..10]) MUST remain available!
+    let mut lines = Vec::new();
+    for i in 0..15u32 {
+        lines.push(format!("Chr1\t{}\t{}\tC1_{i:02}", i * 100, (i + 1) * 100));
+    }
+    for i in 0..10u32 {
+        lines.push(format!("Chr2\t{}\t{}\tC2_{i:02}", i * 100, (i + 1) * 100));
+    }
+    for i in 0..15u32 {
+        lines.push(format!("Chr3\t{}\t{}\tC3_{i:02}", i * 100, (i + 1) * 100));
+    }
+    let line_refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+    let bed = bed_from_lines(&line_refs);
+
+    let block0_pairs: Vec<(String, String)> = (0..10)
+        .map(|i| (format!("C1_{i:02}"), format!("C2_{i:02}")))
+        .collect();
+    let block1_pairs: Vec<(String, String)> = (0..15)
+        .map(|i| (format!("C1_{i:02}"), format!("C3_{i:02}")))
+        .collect();
+    let block0 = SyntenyBlock::new(
+        block0_pairs
+            .iter()
+            .map(|(q, s)| Anchor {
+                query: q.clone(),
+                subject: s.clone(),
+                score: AnchorScore::scanned(500),
+            })
+            .collect(),
+    );
+    let block1 = SyntenyBlock::new(
+        block1_pairs
+            .iter()
+            .map(|(q, s)| Anchor {
+                query: q.clone(),
+                subject: s.clone(),
+                score: AnchorScore::scanned(500),
+            })
+            .collect(),
+    );
+
+    let res = project_tracks(
+        &bed,
+        &[block0, block1],
+        &McscanConfig {
+            iter: 10,
+            nm: DEFAULT_NM,
+        },
+    )
+    .unwrap();
+    assert_eq!(res.tracks.len(), 2, "expected Track 1 and Track 2");
+
+    // Track 1: Chr1 -> Chr3, Chr2 -> Chr1, Chr3 -> Chr1.
+    for i in 0..15 {
+        let r1 = bed.rank_of(&format!("C1_{i:02}")).unwrap().as_usize();
+        assert_eq!(
+            res.tracks[0][r1].as_deref(),
+            Some(format!("C3_{i:02}").as_str())
+        );
+        let r3 = bed.rank_of(&format!("C3_{i:02}")).unwrap().as_usize();
+        assert_eq!(
+            res.tracks[0][r3].as_deref(),
+            Some(format!("C1_{i:02}").as_str())
+        );
+    }
+    for i in 0..10 {
+        let r2 = bed.rank_of(&format!("C2_{i:02}")).unwrap().as_usize();
+        assert_eq!(
+            res.tracks[0][r2].as_deref(),
+            Some(format!("C1_{i:02}").as_str())
+        );
+    }
+
+    // Track 2: Chr1[0..10] -> Chr2[0..10] retained (not dropped when its Chr2 mirror won Track 1).
+    for i in 0..10 {
+        let r1 = bed.rank_of(&format!("C1_{i:02}")).unwrap().as_usize();
+        assert_eq!(
+            res.tracks[1][r1].as_deref(),
+            Some(format!("C2_{i:02}").as_str())
+        );
+    }
+    for i in 10..15 {
+        let r1 = bed.rank_of(&format!("C1_{i:02}")).unwrap().as_usize();
+        assert_eq!(res.tracks[1][r1], None);
+    }
 }
 
 #[test]
@@ -871,4 +977,104 @@ fn cli_ortholog_full_self_comparison_completes_cleanly() {
     assert!(tmp.path().join("S.S.1x1.blocks").exists());
     assert!(tmp.path().join("S.S.rbh").exists());
     assert!(tmp.path().join("S.S.ortholog").exists());
+}
+
+#[test]
+fn make_ortholog_guards_collisions_attributes_read_errors_and_stages_atomically() {
+    use synten::io::IoError;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let blocks = tmp.path().join("A.B.blocks");
+    let rbh = tmp.path().join("A.B.rbh");
+    fs::write(&blocks, "A1\t.\nA2\tB2\n").unwrap();
+    fs::write(&rbh, "A1\tB1\t1.00\n").unwrap();
+
+    // 1) Output colliding with blocks_path or rbh_path is rejected without modifying inputs.
+    for colliding in [&blocks, &rbh] {
+        let err = make_ortholog(&blocks, &rbh, colliding).expect_err("collision must fail");
+        match err {
+            ProjectError::Io(IoError::WriteFile { path, source }) => {
+                assert_eq!(path, *colliding);
+                assert_eq!(source.kind(), std::io::ErrorKind::InvalidInput);
+            }
+            other => panic!("expected WriteFile InvalidInput on collision, got: {other:?}"),
+        }
+    }
+    assert_eq!(fs::read_to_string(&blocks).unwrap(), "A1\t.\nA2\tB2\n");
+    assert_eq!(fs::read_to_string(&rbh).unwrap(), "A1\tB1\t1.00\n");
+
+    // 2) Corrupt UTF-8 in rbh_path reports ReadFile(rbh_path) and leaves pre-existing output intact.
+    let bad_rbh = tmp.path().join("bad.rbh");
+    fs::write(&bad_rbh, b"A1\t\xFF\xFE\n").unwrap();
+    let out = tmp.path().join("A.B.ortholog");
+    fs::write(&out, "ORIGINAL_ORTHOLOG\n").unwrap();
+
+    let err_rbh = make_ortholog(&blocks, &bad_rbh, &out).expect_err("invalid UTF-8 rbh must fail");
+    match err_rbh {
+        ProjectError::Io(IoError::ReadFile { path, .. }) => assert_eq!(path, bad_rbh),
+        other => panic!("expected ReadFile on bad_rbh, got: {other:?}"),
+    }
+    assert_eq!(fs::read_to_string(&out).unwrap(), "ORIGINAL_ORTHOLOG\n");
+
+    // 3) Corrupt UTF-8 mid-file in blocks_path reports ReadFile(blocks_path), cleans up staged
+    //    temp file, and does not create or truncate output_path.
+    let bad_blocks = tmp.path().join("bad.blocks");
+    fs::write(&bad_blocks, b"A1\t.\nA2\t\xFF\xFE\n").unwrap();
+    let fresh_out = tmp.path().join("fresh.ortholog");
+
+    let err_blocks_fresh =
+        make_ortholog(&bad_blocks, &rbh, &fresh_out).expect_err("bad blocks must fail");
+    match err_blocks_fresh {
+        ProjectError::Io(IoError::ReadFile { path, .. }) => assert_eq!(path, bad_blocks),
+        other => panic!("expected ReadFile on bad_blocks, got: {other:?}"),
+    }
+    assert!(
+        !fresh_out.exists(),
+        "failed make_ortholog must not leave truncated fresh output"
+    );
+
+    let err_blocks_existing =
+        make_ortholog(&bad_blocks, &rbh, &out).expect_err("bad blocks must fail");
+    assert!(matches!(
+        err_blocks_existing,
+        ProjectError::Io(IoError::ReadFile { path, .. }) if path == bad_blocks
+    ));
+    assert_eq!(
+        fs::read_to_string(&out).unwrap(),
+        "ORIGINAL_ORTHOLOG\n",
+        "failed make_ortholog must preserve pre-existing output"
+    );
+
+    let leftover_temps: Vec<_> = fs::read_dir(tmp.path())
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_name().to_string_lossy().starts_with(".synten-"))
+        .collect();
+    assert!(
+        leftover_temps.is_empty(),
+        "must not leave staged temp files behind: {leftover_temps:?}"
+    );
+}
+
+#[test]
+fn cli_ortholog_rejects_full_combined_with_quota() {
+    let tmp = tempfile::tempdir().unwrap();
+    copy_fixture_files("cross_small", &["A.bed", "B.bed", "A.B.last"], tmp.path());
+
+    for quota_arg in ["1:2", "1:1"] {
+        let out = synten_cmd(tmp.path())
+            .args(["ortholog", "A", "B", "--full", "--quota", quota_arg])
+            .output()
+            .unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "expected exit 2 for --full --quota {quota_arg}"
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("--full") && stderr.contains("1:1"),
+            "expected actionable 1:1 quota explanation, got: {stderr}"
+        );
+    }
 }

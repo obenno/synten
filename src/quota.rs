@@ -12,7 +12,7 @@ use thiserror::Error;
 
 use crate::io::{
     BedIndex, CompressionCodec, IoError, SyntenyBlock, create_writer, read_anchors,
-    strip_compression_ext, write_anchors_to_path,
+    rebase_filename_to_dir, strip_anchors_ext, write_anchors_to_path,
 };
 
 /// Default upper-bound rank shrinkage applied to synteny blocks before 1D overlap detection (`--Nm`).
@@ -327,8 +327,8 @@ pub fn build_quota_problem(
             else {
                 continue;
             };
-            let qr = qgene.rank.0;
-            let sr = sgene.rank.0;
+            let qr = qgene.rank.as_u32();
+            let sr = sgene.rank.as_u32();
             if xchr.is_none() {
                 xchr = Some(qgene.seqid.as_str());
                 ychr = Some(sgene.seqid.as_str());
@@ -462,33 +462,22 @@ pub fn default_quota_paths(
     ratio: QuotaRatio,
     out_dir: Option<&Path>,
 ) -> (PathBuf, PathBuf) {
-    let stripped = strip_compression_ext(anchors_path);
-    let prefix = if stripped.extension().and_then(|e| e.to_str()) == Some("anchors") {
-        stripped.with_extension("")
-    } else {
-        stripped
-    };
+    let prefix = strip_anchors_ext(anchors_path);
 
     let tag = ratio.file_tag();
     let mut ids_os = prefix.as_os_str().to_os_string();
     ids_os.push(".");
     ids_os.push(&tag);
-    let mut ids_path = PathBuf::from(ids_os);
+    let ids_path = PathBuf::from(ids_os);
 
     let mut anchors_os = ids_path.as_os_str().to_os_string();
     anchors_os.push(".anchors");
-    let mut screened_path = PathBuf::from(anchors_os);
+    let screened_path = PathBuf::from(anchors_os);
 
-    if let Some(dir) = out_dir {
-        if let Some(name) = ids_path.file_name() {
-            ids_path = dir.join(name);
-        }
-        if let Some(name) = screened_path.file_name() {
-            screened_path = dir.join(name);
-        }
-    }
-
-    (ids_path, screened_path)
+    (
+        rebase_filename_to_dir(ids_path, out_dir),
+        rebase_filename_to_dir(screened_path, out_dir),
+    )
 }
 
 /// Writes ascending 0-based selected block IDs as a single comma-separated line (`0,2,3\n`).
@@ -1402,8 +1391,14 @@ fn solve_lp_relaxation(weights: &[u64], constraints: &[BipConstraint]) -> LpRela
 
         for i in 0..q {
             let d = dir * tab[i * ncols + k];
-            if d > PIVOT_EPS {
-                let theta = rhs[i].max(0.0) / d;
+            let candidate = if d > PIVOT_EPS {
+                Some((rhs[i].max(0.0) / d, false))
+            } else if d < -PIVOT_EPS && basis[i] < p {
+                Some(((1.0 - rhs[i]).max(0.0) / (-d), true))
+            } else {
+                None
+            };
+            if let Some((theta, at_upper)) = candidate {
                 let better = if leave_row.is_none() && k < p {
                     // Prefer bound flip when ratio ties 1.0.
                     theta < 1.0 - 1e-12
@@ -1414,21 +1409,7 @@ fn solve_lp_relaxation(weights: &[u64], constraints: &[BipConstraint]) -> LpRela
                 if better {
                     best_theta = theta;
                     leave_row = Some(i);
-                    leave_at_upper = false;
-                    leave_var = basis[i];
-                }
-            } else if d < -PIVOT_EPS && basis[i] < p {
-                let theta = (1.0 - rhs[i]).max(0.0) / (-d);
-                let better = if leave_row.is_none() && k < p {
-                    theta < 1.0 - 1e-12
-                } else {
-                    theta < best_theta - RATIO_EPS
-                        || ((theta - best_theta).abs() <= RATIO_EPS && basis[i] < leave_var)
-                };
-                if better {
-                    best_theta = theta;
-                    leave_row = Some(i);
-                    leave_at_upper = true;
+                    leave_at_upper = at_upper;
                     leave_var = basis[i];
                 }
             }

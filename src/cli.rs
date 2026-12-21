@@ -17,7 +17,8 @@ use crate::filter::{
     filter_blast_file, is_self_comparison,
 };
 use crate::io::{
-    BedIndex, BedParseOptions, CompressMode, IoError, read_anchors, resolve_existing_input_path,
+    BedIndex, BedParseOptions, CompressMode, CompressionCodec, IoError, paths_match, read_anchors,
+    rebase_filename_to_dir, resolve_existing_input_path, resolve_output_path, strip_anchors_ext,
     strip_compression_ext,
 };
 use crate::liftover::{DEFAULT_DIST as LIFTOVER_DEFAULT_DIST, LiftoverConfig, liftover_to_file};
@@ -170,13 +171,13 @@ enum Command {
     /// JCVI `catalog` subcommand namespace (`ortholog`).
     Catalog(CatalogCommand),
 
-    /// Flat alias for `catalog ortholog`: run pairwise filter -> scan -> liftover pipeline.
+    /// Flat alias for `catalog ortholog`: run pairwise LAST/filter -> scan -> liftover (plus optional `--quota` or `--full`) pipeline.
     Ortholog(OrthologArgs),
 
     /// Filter raw BlastTab alignments (ID normalization, self pre-filter, C-score, tandem collapse).
     Blastfilter(BlastfilterArgs),
 
-    /// JCVI `synteny` subcommand namespace (`scan`, `liftover`).
+    /// JCVI `synteny` subcommand namespace (`scan`, `liftover`, `mcscan`, `screen`, `simple`, `depth`, `summary`).
     Synteny(SyntenyCommand),
 
     /// Flat alias for `synteny scan`: cluster filtered hits into synteny anchor blocks.
@@ -215,7 +216,7 @@ struct CatalogCommand {
 
 #[derive(Debug, Subcommand)]
 enum CatalogSubcommand {
-    /// Run pairwise synteny pipeline (`filter` -> `scan` -> `liftover`) reusing saved `.last[.zst|.gz]`.
+    /// Run pairwise synteny pipeline (live LAST or saved `.last[.zst|.gz]` -> `filter` -> `scan` -> `liftover`, with optional `--quota` or `--full`).
     Ortholog(OrthologArgs),
 }
 
@@ -616,26 +617,37 @@ fn find_saved_last(
     resolve_existing_input_path(last_filename)
 }
 
+fn remove_stale_last_siblings(output_base: &Path, active_last: &Path) -> Result<(), CliError> {
+    for codec in [
+        CompressionCodec::None,
+        CompressionCodec::Zstd,
+        CompressionCodec::Gzip,
+    ] {
+        let sibling = resolve_output_path(output_base, codec);
+        if sibling != active_last && !paths_match(&sibling, active_last) && sibling.is_file() {
+            fs::remove_file(&sibling).map_err(|e| {
+                CliError::Runtime(format!(
+                    "failed to remove stale alignment {}: {e}",
+                    sibling.display()
+                ))
+            })?;
+        }
+    }
+    Ok(())
+}
+
 fn run_ortholog(global: &GlobalOpts, args: &OrthologArgs) -> Result<(), CliError> {
     let _ = args.no_dotplot;
+    if args.full && args.quota.is_some() {
+        return Err(CliError::Usage(
+            "--full cannot be combined with --quota (--full uses a fixed 1:1 quota)".to_string(),
+        ));
+    }
     validate_dbtype_mode(args.dbtype, args.mode)?;
     let cpus = resolve_cpus(args.cpus)?;
     validate_cscore(args.filter.cscore)?;
     validate_self_remove(args.raw.self_remove)?;
-    let quota_ratio = match &args.quota {
-        Some(raw) => {
-            let ratio = QuotaRatio::parse(raw)?;
-            if (global.is_self || args.a == args.b) && ratio.qa != ratio.qb {
-                return Err(QuotaError::AsymmetricSelfQuota {
-                    qa: ratio.qa,
-                    qb: ratio.qb,
-                }
-                .into());
-            }
-            Some(ratio)
-        }
-        None => None,
-    };
+    let quota_ratio = args.quota.as_deref().map(QuotaRatio::parse).transpose()?;
 
     let a_name = args.a.file_name().ok_or_else(|| {
         CliError::Usage(format!(
@@ -656,38 +668,19 @@ fn run_ortholog(global: &GlobalOpts, args: &OrthologArgs) -> Result<(), CliError
     } else {
         find_saved_last(&args.a, global.out_dir.as_deref(), &last_filename)
     };
-
-    let last_path = match saved_last {
-        Some(path) => {
-            global.ensure_out_dir()?;
-            path
-        }
-        None => {
-            let mode = resolve_live_molecule_mode(
-                args.dbtype,
-                args.mode,
-                global.jcvi_compat,
-                &last_filename,
-            )?;
-            global.ensure_out_dir()?;
-            let align_config = AlignConfig {
-                query_fasta: append_fasta_ext(&args.a, mode),
-                subject_fasta: append_fasta_ext(&args.b, mode),
-                mode,
-                cpus,
-                compress: global.effective_compress(),
-                last_dir: args.last_dir.clone(),
-                cache_dir: args.cache_dir.clone(),
-                provenance_path: args
-                    .provenance
-                    .as_deref()
-                    .map(|p| resolve_explicit_output(global.out_dir.as_deref(), p)),
-                output_base: resolve_explicit_output(global.out_dir.as_deref(), &last_filename),
-            };
-            run_last_align(&align_config)?.last_path
-        }
+    let live_mode = if saved_last.is_none() {
+        Some(resolve_live_molecule_mode(
+            args.dbtype,
+            args.mode,
+            global.jcvi_compat,
+            &last_filename,
+        )?)
+    } else {
+        None
     };
 
+    // Fail-fast: resolve BEDs, detect canonicalized self-comparison, validate quota, and load
+    // BED indexes BEFORE spawning upstream LAST or creating output artifacts.
     let qbed_base = append_bed_ext(&args.a);
     let sbed_base = append_bed_ext(&args.b);
     let qbed_path = resolve_existing_input_path(&qbed_base).unwrap_or(qbed_base);
@@ -701,6 +694,34 @@ fn run_ortholog(global: &GlobalOpts, args: &OrthologArgs) -> Result<(), CliError
         qcfg.validate()?;
     }
     let beds = load_beds(&qbed_path, &sbed_path, is_self, global.bed_options())?;
+
+    global.ensure_out_dir()?;
+    let last_path = match saved_last {
+        Some(path) => path,
+        None => {
+            let mode = live_mode.expect("live_mode validated when saved_last is None");
+            let output_base = resolve_explicit_output(global.out_dir.as_deref(), &last_filename);
+            let align_config = AlignConfig {
+                query_fasta: append_fasta_ext(&args.a, mode),
+                subject_fasta: append_fasta_ext(&args.b, mode),
+                mode,
+                cpus,
+                compress: global.effective_compress(),
+                last_dir: args.last_dir.clone(),
+                cache_dir: args.cache_dir.clone(),
+                provenance_path: args
+                    .provenance
+                    .as_deref()
+                    .map(|p| resolve_explicit_output(global.out_dir.as_deref(), p)),
+                output_base: output_base.clone(),
+            };
+            let new_last = run_last_align(&align_config)?.last_path;
+            if args.force_align {
+                remove_stale_last_siblings(&output_base, &new_last)?;
+            }
+            new_last
+        }
+    };
 
     let filtered_base = resolve_explicit_output(
         global.out_dir.as_deref(),
@@ -973,6 +994,8 @@ fn resolve_explicit_output(out_dir: Option<&Path>, path: &Path) -> PathBuf {
 }
 
 struct LoadedBeds {
+    qbed_path: PathBuf,
+    sbed_path: PathBuf,
     qbed: BedIndex,
     sbed: Option<BedIndex>,
     is_self: bool,
@@ -997,6 +1020,8 @@ fn load_beds(
         Some(BedIndex::from_path(sbed_path, bed_opts)?)
     };
     Ok(LoadedBeds {
+        qbed_path: qbed_path.to_path_buf(),
+        sbed_path: sbed_path.to_path_buf(),
         qbed,
         sbed,
         is_self,
@@ -1045,12 +1070,7 @@ fn run_blastfilter(global: &GlobalOpts, args: &BlastfilterArgs) -> Result<(), Cl
 }
 
 fn default_lifted_anchors_path(anchors_path: &Path) -> PathBuf {
-    let stripped = strip_compression_ext(anchors_path);
-    let mut base = if stripped.extension().and_then(|e| e.to_str()) == Some("anchors") {
-        stripped.with_extension("").into_os_string()
-    } else {
-        stripped.into_os_string()
-    };
+    let mut base = strip_anchors_ext(anchors_path).into_os_string();
     base.push(".lifted.anchors");
     PathBuf::from(base)
 }
@@ -1108,16 +1128,10 @@ fn run_liftover(global: &GlobalOpts, args: &LiftoverArgs) -> Result<(), CliError
 
     let output_path = match &args.output {
         Some(path) => resolve_explicit_output(global.out_dir.as_deref(), path),
-        None => {
-            let default_path = default_lifted_anchors_path(&args.anchors);
-            match global.out_dir.as_deref() {
-                Some(dir) => match default_path.file_name() {
-                    Some(name) => dir.join(name),
-                    None => default_path,
-                },
-                None => default_path,
-            }
-        }
+        None => rebase_filename_to_dir(
+            default_lifted_anchors_path(&args.anchors),
+            global.out_dir.as_deref(),
+        ),
     };
 
     let config = LiftoverConfig {
@@ -1278,10 +1292,6 @@ struct DepthArgs {
         value_name = "PATH"
     )]
     depthfile: Option<PathBuf>,
-
-    /// Accepted as a silent no-op for JCVI CLI compatibility (plotting is out of scope).
-    #[arg(long)]
-    histogram: bool,
 }
 
 #[derive(Debug, Args)]
@@ -1384,16 +1394,7 @@ fn run_simple(global: &GlobalOpts, args: &SimpleArgs) -> Result<(), CliError> {
 
     let output_path = match &args.output {
         Some(path) => resolve_explicit_output(global.out_dir.as_deref(), path),
-        None => {
-            let default_path = default_simple_path(&args.anchors);
-            match global.out_dir.as_deref() {
-                Some(dir) => match default_path.file_name() {
-                    Some(name) => dir.join(name),
-                    None => default_path,
-                },
-                None => default_path,
-            }
-        }
+        None => default_simple_path(&args.anchors, global.out_dir.as_deref()),
     };
 
     let config = SimpleConfig {
@@ -1412,16 +1413,9 @@ fn run_simple(global: &GlobalOpts, args: &SimpleArgs) -> Result<(), CliError> {
 }
 
 fn run_depth(global: &GlobalOpts, args: &DepthArgs) -> Result<(), CliError> {
-    let _ = args.histogram;
     global.ensure_out_dir()?;
 
-    let (qbed_path, sbed_path) = resolve_bed_paths(
-        args.beds.qbed.as_deref(),
-        args.beds.sbed.as_deref(),
-        &[&args.anchors],
-    )?;
-    let is_self = is_self_comparison(&qbed_path, &sbed_path, global.is_self);
-    let beds = load_beds(&qbed_path, &sbed_path, is_self, global.bed_options())?;
+    let beds = resolve_and_load_beds(global, &args.beds, &[&args.anchors])?;
     let blocks = read_anchors(&args.anchors)?;
 
     let result = compute_depth(&blocks, &beds.qbed, beds.sbed(), beds.is_self)?;
@@ -1431,11 +1425,11 @@ fn run_depth(global: &GlobalOpts, args: &DepthArgs) -> Result<(), CliError> {
         write_depth_file(&out_path, &beds.qbed, &result.query)?;
     }
 
-    let qlabel = bed_genome_label(&qbed_path);
+    let qlabel = bed_genome_label(&beds.qbed_path);
     let slabel = if beds.is_self {
         None
     } else {
-        Some(bed_genome_label(&sbed_path))
+        Some(bed_genome_label(&beds.sbed_path))
     };
     print!(
         "{}",

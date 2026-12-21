@@ -9,7 +9,7 @@ use thiserror::Error;
 
 use crate::io::{
     BedIndex, CompressionCodec, GeneRank, IoError, SyntenyBlock, create_writer, open_reader,
-    read_anchors, strip_compression_ext, write_anchors_to_path,
+    read_anchors, rebase_filename_to_dir, strip_anchors_ext, write_anchors_to_path,
 };
 use crate::scan::DEFAULT_INTRABOUND;
 
@@ -33,6 +33,8 @@ pub enum ReportError {
     },
     #[error("failed to parse block ID '{token}' in {path}")]
     InvalidBlockId { path: PathBuf, token: String },
+    #[error("BED gene count ({bed_len}) does not match depth vector length ({depth_len})")]
+    DepthLengthMismatch { bed_len: usize, depth_len: usize },
 }
 
 /// Relative collinearity orientation of a [`SyntenyBlock`] determined by OLS slope sign.
@@ -194,16 +196,12 @@ fn project_block<'a>(
 }
 
 /// Derives the default `.simple` output path from an `.anchors` input path
-/// (e.g., `A.B.anchors` -> `A.B.simple`, `A.B.anchors.zst` -> `A.B.simple`).
-pub fn default_simple_path(anchors_path: impl AsRef<Path>) -> PathBuf {
-    let stripped = strip_compression_ext(anchors_path);
-    let mut base = if stripped.extension().and_then(|e| e.to_str()) == Some("anchors") {
-        stripped.with_extension("").into_os_string()
-    } else {
-        stripped.into_os_string()
-    };
+/// (e.g., `A.B.anchors` -> `A.B.simple`, `A.B.anchors.zst` -> `A.B.simple`),
+/// optionally rebasing into `out_dir`.
+pub fn default_simple_path(anchors_path: impl AsRef<Path>, out_dir: Option<&Path>) -> PathBuf {
+    let mut base = strip_anchors_ext(anchors_path).into_os_string();
     base.push(".simple");
-    PathBuf::from(base)
+    rebase_filename_to_dir(PathBuf::from(base), out_dir)
 }
 
 /// Converts [`SyntenyBlock`] records into 6-column [`SimpleBlock`] summaries.
@@ -217,7 +215,6 @@ pub fn build_simple_blocks(
         let Some(geom) = project_block(idx, block, qbed, sbed)? else {
             continue;
         };
-        let _ = (geom.qseqid, geom.sseqid);
         let start_gene_a = qbed
             .by_rank(geom.min_qi)
             .expect("min_qi derived from qbed")
@@ -389,14 +386,16 @@ pub fn parse_ids_file(path: impl AsRef<Path>) -> Result<HashSet<usize>, ReportEr
     Ok(ids)
 }
 
+/// True 1D interval distance (edge-to-edge gap): `0` when `[a_min, a_max]` and `[b_min, b_max]`
+/// overlap or touch, and `right_min - left_max` when disjoint (ordering `left_min <= right_min`).
 #[inline]
 fn range_distance(a_min: u32, a_max: u32, b_min: u32, b_max: u32) -> u32 {
-    let (left_min, right_max) = if b_min < a_min {
-        (b_min, a_max)
+    let (left_max, right_min) = if a_min <= b_min {
+        (a_max, b_min)
     } else {
-        (a_min, b_max)
+        (b_max, a_min)
     };
-    right_max.saturating_sub(left_min).saturating_add(1)
+    right_min.saturating_sub(left_max)
 }
 
 /// Filters [`SyntenyBlock`] records according to [`ScreenConfig`], preserving block order.
@@ -407,6 +406,20 @@ pub fn screen_blocks(
     config: &ScreenConfig,
 ) -> Result<ScreenResult, ReportError> {
     let sbed = if config.is_self { qbed } else { sbed };
+    let seqpairs_lookup: Option<HashSet<(&str, &str)>> = config.seqpairs.as_ref().map(|pairs| {
+        let mut set = HashSet::with_capacity(if config.is_self {
+            pairs.len() * 2
+        } else {
+            pairs.len()
+        });
+        for (a, b) in pairs {
+            set.insert((a.as_str(), b.as_str()));
+            if config.is_self {
+                set.insert((b.as_str(), a.as_str()));
+            }
+        }
+        set
+    });
     let mut retained = Vec::new();
 
     for (idx, block) in blocks.iter().enumerate() {
@@ -428,15 +441,8 @@ pub fn screen_blocks(
             }
         }
 
-        if let Some(seqpairs) = &config.seqpairs {
-            let matched = seqpairs
-                .iter()
-                .any(|(a, b)| a == geom.qseqid && b == geom.sseqid)
-                || (config.is_self
-                    && seqpairs
-                        .iter()
-                        .any(|(a, b)| a == geom.sseqid && b == geom.qseqid));
-            if !matched {
+        if let Some(seqpairs) = &seqpairs_lookup {
+            if !seqpairs.contains(&(geom.qseqid, geom.sseqid)) {
                 continue;
             }
         }
@@ -484,7 +490,7 @@ pub fn screen_to_file(
 
     if config.emit_simple {
         let simple_rows = build_simple_blocks(&res.blocks, qbed, sbed)?;
-        let simple_path = default_simple_path(output_path);
+        let simple_path = default_simple_path(output_path, None);
         write_simple_to_path(
             &simple_path,
             &simple_rows,
@@ -634,6 +640,12 @@ pub fn write_depth_file(
     bed: &BedIndex,
     depth: &GenomeDepth,
 ) -> Result<(), ReportError> {
+    if bed.len() != depth.per_gene_depths.len() {
+        return Err(ReportError::DepthLengthMismatch {
+            bed_len: bed.len(),
+            depth_len: depth.per_gene_depths.len(),
+        });
+    }
     let path = path.as_ref();
     let mut writer = create_writer(path, CompressionCodec::None)?;
     for (gene, &d) in bed.genes().iter().zip(depth.per_gene_depths.iter()) {

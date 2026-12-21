@@ -3,18 +3,18 @@
 use std::env;
 use std::ffi::OsString;
 use std::fmt::Write as _;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitStatus, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::Duration;
 
 use thiserror::Error;
 
-use crate::io::{ArtifactKind, CompressMode, IoError, resolve_output_path, wrap_writer};
+use crate::io::{ArtifactKind, CompressMode, StagedTempFile, resolve_output_path, wrap_writer};
 
 const HASH_BUF_CAPACITY: usize = 64 * 1024;
 const STREAM_BUF_CAPACITY: usize = 64 * 1024;
@@ -181,9 +181,6 @@ pub enum AlignError {
 
     #[error("lastdb exited successfully but did not create expected index marker {path}")]
     IncompleteIndex { path: PathBuf },
-
-    #[error(transparent)]
-    Io(#[from] IoError),
 
     #[error("{context} ({path}): {source}")]
     Fs {
@@ -416,20 +413,7 @@ fn check_executable_file(name: &'static str, path: &Path) -> Result<(), AlignErr
 }
 
 fn is_executable_candidate(path: &Path) -> bool {
-    let Ok(meta) = fs::metadata(path) else {
-        return false;
-    };
-    if !meta.is_file() {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if meta.permissions().mode() & 0o111 == 0 {
-            return false;
-        }
-    }
-    true
+    check_executable_file("", path).is_ok()
 }
 
 fn find_binary(name: &'static str, last_dir: Option<&Path>) -> Result<PathBuf, AlignError> {
@@ -613,72 +597,6 @@ impl Drop for StagedDir {
     }
 }
 
-struct StagedFile {
-    path: PathBuf,
-    armed: bool,
-}
-
-impl StagedFile {
-    fn create_sibling(target: &Path, label: &str) -> Result<(Self, File), AlignError> {
-        let parent = match target.parent() {
-            Some(p) if !p.as_os_str().is_empty() => p,
-            _ => Path::new("."),
-        };
-        let pid = std::process::id();
-        for _ in 0..MAX_TEMP_CREATE_ATTEMPTS {
-            let seq = STAGING_COUNTER.fetch_add(1, Ordering::Relaxed);
-            let candidate = parent.join(format!(".synten-{label}-{pid}-{seq}.tmp"));
-            match OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&candidate)
-            {
-                Ok(file) => {
-                    return Ok((
-                        Self {
-                            path: candidate,
-                            armed: true,
-                        },
-                        file,
-                    ));
-                }
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
-                Err(source) => {
-                    return Err(AlignError::Fs {
-                        context: format!("failed to create staging file for {label}"),
-                        path: candidate,
-                        source,
-                    });
-                }
-            }
-        }
-        Err(AlignError::Fs {
-            context: format!("exhausted unique staging filenames for {label}"),
-            path: target.to_path_buf(),
-            source: io::Error::new(
-                io::ErrorKind::AlreadyExists,
-                "could not create unique staging file",
-            ),
-        })
-    }
-
-    fn path(&self) -> &Path {
-        &self.path
-    }
-
-    fn disarm(&mut self) {
-        self.armed = false;
-    }
-}
-
-impl Drop for StagedFile {
-    fn drop(&mut self) {
-        if self.armed {
-            let _ = fs::remove_file(&self.path);
-        }
-    }
-}
-
 fn ensure_parent_dir(path: &Path, context: &str) -> Result<(), AlignError> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
@@ -808,6 +726,55 @@ fn copy_stream<R: Read, W: Write>(mut reader: R, mut writer: W) -> io::Result<()
     }
 }
 
+fn stream_lastal_child<W: Write>(
+    child: &mut Child,
+    lastal_path: &Path,
+    staged_path: &Path,
+    writer: &mut W,
+) -> Result<(), AlignError> {
+    let child_stdout = child
+        .stdout
+        .take()
+        .expect("lastal stdout was configured as Stdio::piped()");
+    let child_stderr = child
+        .stderr
+        .take()
+        .expect("lastal stderr was configured as Stdio::piped()");
+
+    let (copy_result, stderr_text) = thread::scope(|scope| {
+        let stderr_handle = scope.spawn(|| drain_bounded_stderr(child_stderr));
+        let copy_res = copy_stream(child_stdout, writer);
+        if copy_res.is_err() {
+            // `child_stdout` was already consumed and dropped by `copy_stream`.
+            // Terminate the child before joining stderr so a write failure cannot deadlock
+            // waiting on a child that ignores SIGPIPE or continues computing.
+            let _ = child.kill();
+        }
+        let stderr_str = stderr_handle.join().unwrap_or_default();
+        (copy_res, stderr_str)
+    });
+
+    let status = child.wait().map_err(|source| AlignError::Fs {
+        context: "failed to wait for lastal child process".to_string(),
+        path: lastal_path.to_path_buf(),
+        source,
+    })?;
+
+    if let Err(source) = copy_result {
+        return Err(AlignError::Fs {
+            context: "failed while streaming lastal stdout to disk".to_string(),
+            path: staged_path.to_path_buf(),
+            source,
+        });
+    }
+
+    if !status.success() {
+        return Err(AlignError::command_failed("lastal", status, stderr_text));
+    }
+
+    Ok(())
+}
+
 fn run_lastal_streaming(
     bins: &LastBinaries,
     db_prefix: &Path,
@@ -823,10 +790,17 @@ fn run_lastal_streaming(
         "failed to create parent directory for LAST alignment output",
     )?;
 
-    let (mut staged, file) = StagedFile::create_sibling(&final_output, "lastal")?;
+    let (staged, file) =
+        StagedTempFile::create_sibling(&final_output, "lastal").map_err(|source| {
+            AlignError::Fs {
+                context: "failed to create staging file for lastal".to_string(),
+                path: final_output.clone(),
+                source,
+            }
+        })?;
     let mut writer = wrap_writer(file, codec).map_err(|source| AlignError::Fs {
         context: "failed to initialize compressed alignment writer".to_string(),
-        path: staged.path().to_path_buf(),
+        path: staged.temp_path().to_path_buf(),
         source,
     })?;
 
@@ -859,59 +833,25 @@ fn run_lastal_streaming(
         source,
     })?;
 
-    let child_stdout = child
-        .stdout
-        .take()
-        .expect("lastal stdout was configured as Stdio::piped()");
-    let child_stderr = child
-        .stderr
-        .take()
-        .expect("lastal stderr was configured as Stdio::piped()");
-
-    let (copy_result, stderr_text) = thread::scope(|scope| {
-        let stderr_handle = scope.spawn(|| drain_bounded_stderr(child_stderr));
-        let copy_res = copy_stream(child_stdout, &mut writer);
-        let stderr_str = stderr_handle.join().unwrap_or_default();
-        (copy_res, stderr_str)
-    });
-
-    if copy_result.is_err() {
-        let _ = child.kill();
-    }
-
-    let status = child.wait().map_err(|source| AlignError::Fs {
-        context: "failed to wait for lastal child process".to_string(),
-        path: bins.lastal.clone(),
-        source,
-    })?;
-
-    if !status.success() {
-        // Drop writer before StagedFile drops so the file handle is closed cleanly.
+    if let Err(err) = stream_lastal_child(&mut child, &bins.lastal, staged.temp_path(), &mut writer)
+    {
+        // Drop writer before StagedTempFile drops so the file handle is closed cleanly.
         drop(writer);
-        return Err(AlignError::command_failed("lastal", status, stderr_text));
+        return Err(err);
     }
 
-    if let Err(source) = copy_result {
-        drop(writer);
-        return Err(AlignError::Fs {
-            context: "failed while streaming lastal stdout to disk".to_string(),
-            path: staged.path().to_path_buf(),
-            source,
-        });
-    }
-
-    writer.finish().map_err(|source| AlignError::Fs {
+    let file = writer.finish().map_err(|source| AlignError::Fs {
         context: "failed to finalize alignment output stream".to_string(),
-        path: staged.path().to_path_buf(),
+        path: staged.temp_path().to_path_buf(),
         source,
     })?;
+    drop(file);
 
-    fs::rename(staged.path(), &final_output).map_err(|source| AlignError::Fs {
+    staged.commit().map_err(|source| AlignError::Fs {
         context: "failed to commit alignment output file".to_string(),
         path: final_output.clone(),
         source,
     })?;
-    staged.disarm();
 
     Ok((final_output, lastal_args_display))
 }
@@ -921,22 +861,26 @@ fn write_provenance_json(path: &Path, provenance: &AlignProvenance) -> Result<()
         path,
         "failed to create parent directory for provenance JSON",
     )?;
-    let (mut staged, mut file) = StagedFile::create_sibling(path, "provenance")?;
+    let (staged, mut file) =
+        StagedTempFile::create_sibling(path, "provenance").map_err(|source| AlignError::Fs {
+            context: "failed to create staging file for provenance".to_string(),
+            path: path.to_path_buf(),
+            source,
+        })?;
     let json = provenance.to_json();
     file.write_all(json.as_bytes())
         .and_then(|()| file.flush())
         .map_err(|source| AlignError::Fs {
             context: "failed to write provenance JSON".to_string(),
-            path: staged.path().to_path_buf(),
+            path: staged.temp_path().to_path_buf(),
             source,
         })?;
     drop(file);
-    fs::rename(staged.path(), path).map_err(|source| AlignError::Fs {
+    staged.commit().map_err(|source| AlignError::Fs {
         context: "failed to commit provenance JSON file".to_string(),
         path: path.to_path_buf(),
         source,
     })?;
-    staged.disarm();
     Ok(())
 }
 
@@ -1089,4 +1033,77 @@ fn push_json_kv_str_array(out: &mut String, key: &str, values: &[String], traili
         out.push(',');
     }
     out.push('\n');
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+
+    struct FailingWriter;
+
+    impl Write for FailingWriter {
+        fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
+            Err(io::Error::other("simulated disk full (ENOSPC)"))
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stream_lastal_child_write_error_kills_child_without_deadlock_and_reports_fs_error() {
+        // Child ignores SIGPIPE, emits stdout to trigger FailingWriter, then sleeps holding stderr
+        // open. Killing the child before joining stderr must prevent a 30s hang, and checking
+        // copy_result before status.success() must surface AlignError::Fs rather than SIGKILL/OOM.
+        let mut child = Command::new("/bin/sh")
+            .args([
+                "-c",
+                "trap '' PIPE; printf 'A1\tB1\t99.0\t100\t1\t0\t1\t100\t1\t100\t1e-50\t200\n'; sleep 30",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn sh child");
+
+        let start = Instant::now();
+        let err = stream_lastal_child(
+            &mut child,
+            Path::new("/bin/sh"),
+            Path::new("/tmp/fake.last.tmp"),
+            &mut FailingWriter,
+        )
+        .expect_err("simulated write failure must return Err");
+        let elapsed = start.elapsed();
+
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "stream_lastal_child hung instead of killing child before stderr join: {elapsed:?}"
+        );
+        match err {
+            AlignError::Fs {
+                context,
+                path,
+                source,
+            } => {
+                assert!(
+                    context.contains("streaming lastal stdout"),
+                    "unexpected context: {context}"
+                );
+                assert_eq!(path, Path::new("/tmp/fake.last.tmp"));
+                assert!(
+                    source.to_string().contains("simulated disk full"),
+                    "unexpected source error: {source}"
+                );
+            }
+            other => {
+                panic!(
+                    "expected AlignError::Fs for write error (not CommandFailed/OOM), got: {other:?}"
+                )
+            }
+        }
+    }
 }
