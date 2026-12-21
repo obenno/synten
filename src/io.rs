@@ -5,10 +5,11 @@ use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fmt;
-use std::fs::File;
+use std::fs::{File, OpenOptions};
 use std::io::{self, BufRead, BufReader, BufWriter, Cursor, Read, Write};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 
 use flate2::Compression as GzipCompression;
 use flate2::read::MultiGzDecoder;
@@ -21,6 +22,9 @@ const IO_BUF_CAPACITY: usize = 64 * 1024;
 const ZSTD_MAGIC: [u8; 4] = [0x28, 0xB5, 0x2F, 0xFD];
 const GZIP_MAGIC: [u8; 2] = [0x1F, 0x8B];
 const ZSTD_DEFAULT_LEVEL: i32 = 3;
+const MAX_TEMP_CREATE_ATTEMPTS: usize = 1024;
+
+static STAGED_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Structured I/O and parsing errors with source path and 1-based line context.
 #[derive(Debug, Error)]
@@ -170,6 +174,118 @@ pub fn strip_compression_ext(path: impl AsRef<Path>) -> PathBuf {
     match path.extension().and_then(|e| e.to_str()) {
         Some("zst" | "gz") => path.with_extension(""),
         _ => path.to_path_buf(),
+    }
+}
+
+/// Strips an optional trailing compression extension (`.zst`/`.gz`) and then an optional
+/// `.anchors` extension, returning the prefix path.
+pub fn strip_anchors_ext(path: impl AsRef<Path>) -> PathBuf {
+    let stripped = strip_compression_ext(path);
+    if stripped.extension().and_then(|e| e.to_str()) == Some("anchors") {
+        stripped.with_extension("")
+    } else {
+        stripped
+    }
+}
+
+/// Rebases `path`'s filename into `out_dir` when `out_dir` is `Some(dir)`, otherwise returns `path`.
+pub fn rebase_filename_to_dir(path: impl AsRef<Path>, out_dir: Option<&Path>) -> PathBuf {
+    let path = path.as_ref();
+    match out_dir {
+        Some(dir) => match path.file_name() {
+            Some(name) => dir.join(name),
+            None => path.to_path_buf(),
+        },
+        None => path.to_path_buf(),
+    }
+}
+
+/// Returns `true` if `a` and `b` resolve to the same canonical filesystem path (falling back to
+/// lexical equality if either path does not yet exist on disk).
+pub fn paths_match(a: &Path, b: &Path) -> bool {
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => a == b,
+    }
+}
+
+/// RAII handle for an atomic sibling temporary file created via `create_new(true)`.
+///
+/// The temporary file is unlinked automatically on drop unless committed via [`Self::commit`].
+pub struct StagedTempFile {
+    temp_path: PathBuf,
+    target_path: PathBuf,
+    armed: bool,
+}
+
+impl StagedTempFile {
+    /// Creates a unique sibling temporary file next to `target_path` using `O_CREAT | O_EXCL`
+    /// (`create_new(true)`), returning the RAII guard alongside the open [`File`] handle.
+    pub fn create_sibling(target_path: impl AsRef<Path>, label: &str) -> io::Result<(Self, File)> {
+        let target_path = target_path.as_ref();
+        let parent = match target_path.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
+        };
+        let pid = std::process::id();
+        for _ in 0..MAX_TEMP_CREATE_ATTEMPTS {
+            let seq = STAGED_TEMP_COUNTER.fetch_add(1, AtomicOrdering::Relaxed);
+            let candidate = parent.join(format!(".synten-{label}-{pid}-{seq}.tmp"));
+            match OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&candidate)
+            {
+                Ok(file) => {
+                    return Ok((
+                        Self {
+                            temp_path: candidate,
+                            target_path: target_path.to_path_buf(),
+                            armed: true,
+                        },
+                        file,
+                    ));
+                }
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(err) => return Err(err),
+            }
+        }
+        Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!(
+                "exhausted unique staging filenames for {label} alongside {}",
+                target_path.display()
+            ),
+        ))
+    }
+
+    /// Returns the path of the staged temporary file.
+    #[inline]
+    pub fn temp_path(&self) -> &Path {
+        &self.temp_path
+    }
+
+    /// Returns the final destination path this staged file will commit to.
+    #[inline]
+    pub fn target_path(&self) -> &Path {
+        &self.target_path
+    }
+
+    /// Atomically renames the staged temporary file to `target_path` and disarms cleanup.
+    ///
+    /// Callers must flush and close the associated file handle before calling `commit`.
+    pub fn commit(mut self) -> io::Result<PathBuf> {
+        std::fs::rename(&self.temp_path, &self.target_path)?;
+        self.armed = false;
+        Ok(self.target_path.clone())
+    }
+}
+
+impl Drop for StagedTempFile {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = std::fs::remove_file(&self.temp_path);
+        }
     }
 }
 

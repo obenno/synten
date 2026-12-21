@@ -2,14 +2,14 @@
 
 use std::collections::HashSet;
 use std::ffi::OsString;
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io::{self, BufRead, BufWriter, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::io::{
     ArtifactKind, BedIndex, BlastTabLine, BlastTabReader, CompressMode, GeneRank, IoError,
-    create_writer, read_anchors, resolve_output_path, strip_compression_ext,
+    StagedTempFile, create_writer, paths_match, read_anchors, rebase_filename_to_dir,
+    resolve_output_path, strip_compression_ext,
 };
 
 /// Default minimum C-score ratio (`score / max(best_q, best_s) > cscore`).
@@ -29,9 +29,6 @@ pub const SELF_PREFILTER_MAX_EVALUE: f64 = 0.01;
 
 const MAX_MISSING_ID_EXAMPLES: usize = 5;
 const INVERSE_BUF_CAPACITY: usize = 64 * 1024;
-const MAX_TEMP_CREATE_ATTEMPTS: usize = 1024;
-
-static INVERSE_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Configuration for the `blastfilter` stage.
 #[derive(Debug, Clone, PartialEq)]
@@ -119,13 +116,6 @@ pub fn normalize_gene_id(raw: &str, strip_names: bool) -> &str {
     trimmed
 }
 
-fn paths_match(a: &Path, b: &Path) -> bool {
-    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
-        (Ok(ca), Ok(cb)) => ca == cb,
-        _ => a == b,
-    }
-}
-
 /// Detects whether a comparison is a **Self Comparison** from an explicit `--self` flag or
 /// matching canonicalized BED paths.
 pub fn is_self_comparison(qbed_path: &Path, sbed_path: &Path, explicit_self: bool) -> bool {
@@ -148,13 +138,7 @@ pub fn self_prefilter_drops_hit(line: &BlastTabLine<'_>, self_remove: f64) -> bo
 
 fn rebase_to_out_dir(blast_path: impl AsRef<Path>, out_dir: Option<&Path>) -> PathBuf {
     let stripped = strip_compression_ext(blast_path);
-    match out_dir {
-        Some(dir) => match stripped.file_name() {
-            Some(name) => dir.join(name),
-            None => stripped,
-        },
-        None => stripped,
-    }
+    rebase_filename_to_dir(stripped, out_dir)
 }
 
 /// Builds the `--jcvi-compat` self pre-filter output path (`<blast>.P{int(self_remove)}L0.inverse`).
@@ -422,43 +406,6 @@ fn record_missing_example(examples: &mut Vec<String>, gene_id: &str) {
     }
 }
 
-fn sibling_temp_path(target_path: &Path, pid: u32, seq: u64) -> PathBuf {
-    let mut name = OsString::from(".");
-    match target_path.file_name() {
-        Some(file_name) => name.push(file_name),
-        None => name.push("synten"),
-    }
-    name.push(format!(".tmp.{pid}.{seq}"));
-    match target_path.parent() {
-        Some(parent) if !parent.as_os_str().is_empty() => parent.join(name),
-        _ => PathBuf::from(name),
-    }
-}
-
-fn create_sibling_temp_file(target_path: &Path) -> io::Result<(PathBuf, File)> {
-    let pid = std::process::id();
-    for _ in 0..MAX_TEMP_CREATE_ATTEMPTS {
-        let seq = INVERSE_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let temp_path = sibling_temp_path(target_path, pid, seq);
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temp_path)
-        {
-            Ok(file) => return Ok((temp_path, file)),
-            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(err) => return Err(err),
-        }
-    }
-    Err(io::Error::new(
-        io::ErrorKind::AlreadyExists,
-        format!(
-            "failed to allocate unique temporary file alongside {}",
-            target_path.display()
-        ),
-    ))
-}
-
 /// Streams `--jcvi-compat` `.P<N>L0.inverse` rows into a unique sibling temporary file and
 /// atomically renames it into place only after filtering and `.filtered` emission succeed.
 ///
@@ -466,7 +413,7 @@ fn create_sibling_temp_file(target_path: &Path) -> io::Result<(PathBuf, File)> {
 /// zero-hit inputs) and cleans it up automatically on any error or early drop.
 struct StagedInverseFile {
     target_path: PathBuf,
-    temp_path: Option<PathBuf>,
+    staged: Option<StagedTempFile>,
     writer: Option<BufWriter<File>>,
 }
 
@@ -474,15 +421,15 @@ impl StagedInverseFile {
     fn new(target_path: PathBuf) -> Self {
         Self {
             target_path,
-            temp_path: None,
+            staged: None,
             writer: None,
         }
     }
 
     fn ensure_open(&mut self) -> io::Result<&mut BufWriter<File>> {
         if self.writer.is_none() {
-            let (temp_path, file) = create_sibling_temp_file(&self.target_path)?;
-            self.temp_path = Some(temp_path);
+            let (staged, file) = StagedTempFile::create_sibling(&self.target_path, "inverse")?;
+            self.staged = Some(staged);
             self.writer = Some(BufWriter::with_capacity(INVERSE_BUF_CAPACITY, file));
         }
         Ok(self.writer.as_mut().expect("staged inverse writer opened"))
@@ -507,17 +454,14 @@ impl StagedInverseFile {
             drop(file);
         }
 
-        let temp_path = self
-            .temp_path
-            .as_ref()
-            .expect("staged inverse temp path initialized");
-        std::fs::rename(temp_path, &target_path).map_err(|source| IoError::WriteFile {
-            path: target_path.clone(),
+        let staged = self
+            .staged
+            .take()
+            .expect("staged inverse temp file initialized");
+        staged.commit().map_err(|source| IoError::WriteFile {
+            path: target_path,
             source,
-        })?;
-
-        self.temp_path = None;
-        Ok(target_path)
+        })
     }
 }
 
@@ -536,10 +480,8 @@ impl Write for StagedInverseFile {
 
 impl Drop for StagedInverseFile {
     fn drop(&mut self) {
+        // Close the file handle before `self.staged` drops and removes the temporary file.
         self.writer.take();
-        if let Some(temp_path) = self.temp_path.take() {
-            let _ = std::fs::remove_file(temp_path);
-        }
     }
 }
 
