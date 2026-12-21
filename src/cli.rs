@@ -8,6 +8,9 @@ use std::process::ExitCode;
 use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
 use thiserror::Error;
 
+use crate::align::{
+    AlignConfig, AlignError, MoleculeMode, append_fasta_ext, default_cpus, run_last_align,
+};
 use crate::filter::{
     DEFAULT_CSCORE, DEFAULT_SELF_REMOVE, DEFAULT_TANDEM_NMAX, FilterConfig, default_filtered_path,
     filter_blast_file, is_self_comparison,
@@ -50,6 +53,15 @@ impl From<IoError> for CliError {
 impl From<ScanError> for CliError {
     fn from(err: ScanError) -> Self {
         Self::Runtime(err.to_string())
+    }
+}
+
+impl From<AlignError> for CliError {
+    fn from(err: AlignError) -> Self {
+        match err {
+            AlignError::InvalidCpus(_) => Self::Usage(err.to_string()),
+            other => Self::Runtime(other.to_string()),
+        }
     }
 }
 
@@ -263,7 +275,23 @@ struct OrthologArgs {
     #[arg(long = "no_dotplot", alias = "no-dotplot")]
     no_dotplot: bool,
 
-    /// Regenerate `<A>.<B>.last` via live LAST even when a saved alignment already exists (M2).
+    /// Number of threads passed to `lastal -P` during live alignment (defaults to available CPUs).
+    #[arg(long, value_name = "N")]
+    cpus: Option<usize>,
+
+    /// Explicit directory containing upstream `lastdb` and `lastal` executables (skips `PATH`).
+    #[arg(long = "last-dir", alias = "last_dir", value_name = "DIR")]
+    last_dir: Option<PathBuf>,
+
+    /// Override directory for the content-addressed LAST index cache.
+    #[arg(long = "cache-dir", alias = "cache_dir", value_name = "DIR")]
+    cache_dir: Option<PathBuf>,
+
+    /// Optional output path to emit a JSON provenance sidecar when running live LAST.
+    #[arg(long, value_name = "PATH")]
+    provenance: Option<PathBuf>,
+
+    /// Regenerate `<A>.<B>.last` via live LAST even when a saved alignment already exists.
     #[arg(long = "force-align", alias = "force_align")]
     force_align: bool,
 }
@@ -431,6 +459,33 @@ fn validate_dbtype_mode(dbtype: Option<DbType>, mode: Option<AlignMode>) -> Resu
     Ok(())
 }
 
+fn resolve_cpus(cpus: Option<usize>) -> Result<usize, CliError> {
+    match cpus {
+        Some(0) => Err(CliError::Usage(
+            "invalid --cpus value '0': expected >= 1".to_string(),
+        )),
+        Some(n) => Ok(n),
+        None => Ok(default_cpus()),
+    }
+}
+
+fn resolve_live_molecule_mode(
+    dbtype: Option<DbType>,
+    mode: Option<AlignMode>,
+    jcvi_compat: bool,
+    last_filename: &Path,
+) -> Result<MoleculeMode, CliError> {
+    match (dbtype, mode) {
+        (Some(DbType::Prot), _) | (_, Some(AlignMode::Protein)) => Ok(MoleculeMode::Protein),
+        (Some(DbType::Nucl), _) | (_, Some(AlignMode::Cds)) => Ok(MoleculeMode::Cds),
+        (None, None) if jcvi_compat => Ok(MoleculeMode::Cds),
+        (None, None) => Err(CliError::Usage(format!(
+            "live LAST alignment for '{}' requires an explicit molecule mode (--dbtype prot / --mode protein or --dbtype nucl / --mode cds); pass --jcvi-compat to restore JCVI's default 'nucl' mode, or provide an existing saved alignment file",
+            last_filename.display()
+        ))),
+    }
+}
+
 fn append_bed_ext(prefix: &Path) -> PathBuf {
     let mut os = prefix.as_os_str().to_os_string();
     os.push(".bed");
@@ -466,15 +521,9 @@ fn find_saved_last(
 fn run_ortholog(global: &GlobalOpts, args: &OrthologArgs) -> Result<(), CliError> {
     let _ = args.no_dotplot;
     validate_dbtype_mode(args.dbtype, args.mode)?;
+    let cpus = resolve_cpus(args.cpus)?;
     validate_cscore(args.filter.cscore)?;
     validate_self_remove(args.raw.self_remove)?;
-
-    if args.force_align {
-        return Err(CliError::Runtime(
-            "--force-align requires live LAST alignment, which is not implemented yet (planned for M2)"
-                .to_string(),
-        ));
-    }
 
     let a_name = args.a.file_name().ok_or_else(|| {
         CliError::Usage(format!(
@@ -490,15 +539,42 @@ fn run_ortholog(global: &GlobalOpts, args: &OrthologArgs) -> Result<(), CliError
     })?;
 
     let last_filename = join_pair_filename(a_name, b_name, ".last");
-    let Some(saved_last_path) = find_saved_last(&args.a, global.out_dir.as_deref(), &last_filename)
-    else {
-        return Err(CliError::Runtime(format!(
-            "no saved alignment file found for '{}' (checked plain, .zst, .gz); live LAST alignment is not implemented yet (planned for M2) — provide an existing saved alignment file",
-            last_filename.display()
-        )));
+    let saved_last = if args.force_align {
+        None
+    } else {
+        find_saved_last(&args.a, global.out_dir.as_deref(), &last_filename)
     };
 
-    global.ensure_out_dir()?;
+    let last_path = match saved_last {
+        Some(path) => {
+            global.ensure_out_dir()?;
+            path
+        }
+        None => {
+            let mode = resolve_live_molecule_mode(
+                args.dbtype,
+                args.mode,
+                global.jcvi_compat,
+                &last_filename,
+            )?;
+            global.ensure_out_dir()?;
+            let align_config = AlignConfig {
+                query_fasta: append_fasta_ext(&args.a, mode),
+                subject_fasta: append_fasta_ext(&args.b, mode),
+                mode,
+                cpus,
+                compress: global.effective_compress(),
+                last_dir: args.last_dir.clone(),
+                cache_dir: args.cache_dir.clone(),
+                provenance_path: args
+                    .provenance
+                    .as_deref()
+                    .map(|p| resolve_explicit_output(global.out_dir.as_deref(), p)),
+                output_base: resolve_explicit_output(global.out_dir.as_deref(), &last_filename),
+            };
+            run_last_align(&align_config)?.last_path
+        }
+    };
 
     let qbed_base = append_bed_ext(&args.a);
     let sbed_base = append_bed_ext(&args.b);
@@ -522,7 +598,7 @@ fn run_ortholog(global: &GlobalOpts, args: &OrthologArgs) -> Result<(), CliError
         &join_pair_filename(a_name, b_name, ".lifted.anchors"),
     );
 
-    // Always recompute downstream Rust stages (ADR-0003) from the reused `.last` alignment.
+    // Always recompute downstream Rust stages (ADR-0003) from the reused or freshly aligned `.last`.
     let filter_config = FilterConfig {
         cscore: args.filter.cscore,
         tandem_nmax: args.filter.tandem_nmax,
@@ -534,7 +610,7 @@ fn run_ortholog(global: &GlobalOpts, args: &OrthologArgs) -> Result<(), CliError
         exclude_anchors: args.filter.exclude.clone(),
     };
     let filter_out = filter_blast_file(
-        &saved_last_path,
+        &last_path,
         &beds.qbed,
         beds.sbed(),
         &filtered_base,
@@ -564,7 +640,7 @@ fn run_ortholog(global: &GlobalOpts, args: &OrthologArgs) -> Result<(), CliError
         no_strip_names: args.raw.no_strip_names,
     };
     liftover_to_file(
-        &saved_last_path,
+        &last_path,
         &anchors_path,
         &lifted_path,
         &beds.qbed,

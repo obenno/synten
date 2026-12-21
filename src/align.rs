@@ -1,1 +1,1092 @@
 //! Upstream LAST (`lastdb` / `lastal`) subprocess adapter, index cache keying, and provenance capture.
+
+use std::env;
+use std::ffi::OsString;
+use std::fmt::Write as _;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Write};
+use std::num::NonZeroUsize;
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::thread;
+use std::time::Duration;
+
+use thiserror::Error;
+
+use crate::io::{ArtifactKind, CompressMode, IoError, resolve_output_path, wrap_writer};
+
+const HASH_BUF_CAPACITY: usize = 64 * 1024;
+const STREAM_BUF_CAPACITY: usize = 64 * 1024;
+const MAX_STDERR_CAPTURE_BYTES: usize = 256 * 1024;
+const MAX_TEMP_CREATE_ATTEMPTS: usize = 1024;
+const MAX_ETXTBSY_RETRIES: usize = 10;
+const ETXTBSY_RETRY_DELAY: Duration = Duration::from_millis(10);
+const OOM_EXIT_CODE: i32 = 137;
+const SIGKILL_SIGNAL: i32 = 9;
+const CACHE_KEY_DOMAIN: &str = "synten-last-index-v1";
+
+static STAGING_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Molecule mode for live upstream LAST alignment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MoleculeMode {
+    /// Protein alignment (`.pep`, `lastdb -p`).
+    Protein,
+    /// Nucleotide / CDS alignment (`.cds`, `lastdb` without `-p`).
+    Cds,
+}
+
+impl MoleculeMode {
+    /// Canonical string identifier used in cache keys, logs, and provenance JSON.
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Protein => "protein",
+            Self::Cds => "cds",
+        }
+    }
+
+    /// FASTA filename extension (including leading dot) resolved for this molecule mode.
+    #[inline]
+    pub const fn fasta_extension(self) -> &'static str {
+        match self {
+            Self::Protein => ".pep",
+            Self::Cds => ".cds",
+        }
+    }
+
+    /// Mode-specific invariant flags passed to `lastdb` (excluding paths).
+    #[inline]
+    pub const fn lastdb_mode_args(self) -> &'static [&'static str] {
+        match self {
+            Self::Protein => &["-p"],
+            Self::Cds => &[],
+        }
+    }
+}
+
+/// Appends the mode-specific FASTA extension (`.pep` or `.cds`) to a species path prefix
+/// without stripping dots in multi-dot prefixes (e.g., `sp.v1` -> `sp.v1.pep`).
+pub fn append_fasta_ext(prefix: &Path, mode: MoleculeMode) -> PathBuf {
+    let mut os: OsString = prefix.as_os_str().to_os_string();
+    os.push(mode.fasta_extension());
+    PathBuf::from(os)
+}
+
+/// Returns the default thread count for `lastal -P` based on available parallelism (minimum `1`).
+pub fn default_cpus() -> usize {
+    thread::available_parallelism()
+        .map(NonZeroUsize::get)
+        .unwrap_or(1)
+}
+
+/// Resolves the platform-specific default cache directory for reusable LAST indexes.
+pub fn default_cache_dir() -> PathBuf {
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(home) = env::var_os("HOME") {
+            if !home.is_empty() {
+                return PathBuf::from(home)
+                    .join("Library")
+                    .join("Caches")
+                    .join("synten")
+                    .join("last-index");
+            }
+        }
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        if let Some(xdg) = env::var_os("XDG_CACHE_HOME") {
+            if !xdg.is_empty() {
+                return PathBuf::from(xdg).join("synten").join("last-index");
+            }
+        }
+        if let Some(home) = env::var_os("HOME") {
+            if !home.is_empty() {
+                return PathBuf::from(home)
+                    .join(".cache")
+                    .join("synten")
+                    .join("last-index");
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    {
+        if let Some(local_app_data) = env::var_os("LOCALAPPDATA") {
+            if !local_app_data.is_empty() {
+                return PathBuf::from(local_app_data)
+                    .join("synten")
+                    .join("last-index");
+            }
+        }
+    }
+
+    env::temp_dir().join("synten-last-index")
+}
+
+/// Errors returned while discovering, invoking, caching, or recording upstream LAST runs.
+#[derive(Debug, Error)]
+pub enum AlignError {
+    #[error("invalid thread count '--cpus {0}': expected >= 1")]
+    InvalidCpus(usize),
+
+    #[error("missing {role} FASTA file: {path}")]
+    MissingFasta { role: &'static str, path: PathBuf },
+
+    #[error(
+        "upstream LAST binary '{name}' not found ({searched}); install upstream LAST (lastdb/lastal) or pass --last-dir <DIR>"
+    )]
+    BinaryNotFound {
+        name: &'static str,
+        searched: String,
+    },
+
+    #[error("upstream LAST binary '{name}' at {path} is not executable: {reason}")]
+    BinaryNotExecutable {
+        name: &'static str,
+        path: PathBuf,
+        reason: String,
+    },
+
+    #[error("failed to spawn {program} ({path}): {source}")]
+    SpawnFailed {
+        program: &'static str,
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
+
+    #[error("{program} --version ({path}) failed ({exit_desc}): {stderr}")]
+    VersionFailed {
+        program: &'static str,
+        path: PathBuf,
+        exit_desc: String,
+        stderr: String,
+    },
+
+    #[error(
+        "{}",
+        format_command_failed(.program, *.exit_code, *.signal, .stderr, .hint.as_deref())
+    )]
+    CommandFailed {
+        program: &'static str,
+        exit_code: Option<i32>,
+        signal: Option<i32>,
+        stderr: String,
+        hint: Option<String>,
+    },
+
+    #[error("lastdb exited successfully but did not create expected index marker {path}")]
+    IncompleteIndex { path: PathBuf },
+
+    #[error(transparent)]
+    Io(#[from] IoError),
+
+    #[error("{context} ({path}): {source}")]
+    Fs {
+        context: String,
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
+}
+
+fn format_command_failed(
+    program: &str,
+    exit_code: Option<i32>,
+    signal: Option<i32>,
+    stderr: &str,
+    hint: Option<&str>,
+) -> String {
+    let exit_desc = format_exit_desc(exit_code, signal);
+    let mut msg = format!("{program} failed ({exit_desc})");
+    if !stderr.is_empty() {
+        let _ = write!(msg, ": {stderr}");
+    }
+    if let Some(h) = hint {
+        let _ = write!(msg, "; hint: {h}");
+    }
+    msg
+}
+
+impl AlignError {
+    fn command_failed(program: &'static str, status: ExitStatus, stderr: String) -> Self {
+        let exit_code = status.code();
+        let signal = status_signal(status);
+        let trimmed_stderr = stderr.trim().to_string();
+        let is_oom = exit_code == Some(OOM_EXIT_CODE) || signal == Some(SIGKILL_SIGNAL);
+        let hint = if is_oom {
+            Some(
+                "process terminated with exit 137 / SIGKILL (often out-of-memory); try lowering --cpus (e.g., --cpus 1)"
+                    .to_string(),
+            )
+        } else {
+            None
+        };
+        Self::CommandFailed {
+            program,
+            exit_code,
+            signal,
+            stderr: trimmed_stderr,
+            hint,
+        }
+    }
+}
+
+/// Discovered upstream LAST executables and their reported `--version` strings.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LastBinaries {
+    pub lastdb: PathBuf,
+    pub lastal: PathBuf,
+    pub lastdb_version: String,
+    pub lastal_version: String,
+}
+
+/// Configuration for running a live upstream LAST alignment (`lastdb` on subject `B`, `lastal` with query `A`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AlignConfig {
+    /// Query FASTA path (`A.pep` or `A.cds`).
+    pub query_fasta: PathBuf,
+    /// Subject/database FASTA path (`B.pep` or `B.cds`).
+    pub subject_fasta: PathBuf,
+    /// Molecule mode (`Protein` -> `-p`/`.pep`, `Cds` -> no `-p`/`.cds`).
+    pub mode: MoleculeMode,
+    /// Number of threads passed to `lastal -P <cpus>` (must be `>= 1`).
+    pub cpus: usize,
+    /// Output compression policy (`auto` compresses bulky `.last` output with `zstd`).
+    pub compress: CompressMode,
+    /// Optional explicit directory containing `lastdb` and `lastal` (disables `PATH` fallback).
+    pub last_dir: Option<PathBuf>,
+    /// Optional override for the content-addressed LAST index cache directory.
+    pub cache_dir: Option<PathBuf>,
+    /// Optional path to emit a JSON provenance sidecar.
+    pub provenance_path: Option<PathBuf>,
+    /// Uncompressed base output path (e.g. `<out_dir>/A.B.last`); codec suffix is appended per `compress`.
+    pub output_base: PathBuf,
+}
+
+/// Structured provenance metadata captured for every live upstream LAST run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AlignProvenance {
+    pub synten_version: String,
+    pub mode: MoleculeMode,
+    pub query_fasta: PathBuf,
+    pub subject_fasta: PathBuf,
+    pub target_blake3: String,
+    pub lastdb_path: PathBuf,
+    pub lastal_path: PathBuf,
+    pub lastdb_version: String,
+    pub lastal_version: String,
+    pub lastdb_args: Vec<String>,
+    pub lastal_args: Vec<String>,
+    pub cache_key: String,
+    pub cache_dir: PathBuf,
+    pub cache_hit: bool,
+    pub cpus: usize,
+    pub output_path: PathBuf,
+}
+
+impl AlignProvenance {
+    /// Serializes provenance metadata as formatted RFC 8259 JSON without external dependencies.
+    pub fn to_json(&self) -> String {
+        let mut out = String::with_capacity(512);
+        out.push_str("{\n");
+        push_json_kv_str(&mut out, "synten_version", &self.synten_version, true);
+        push_json_kv_str(&mut out, "mode", self.mode.as_str(), true);
+        push_json_kv_path(&mut out, "query_fasta", &self.query_fasta, true);
+        push_json_kv_path(&mut out, "subject_fasta", &self.subject_fasta, true);
+        push_json_kv_str(&mut out, "target_blake3", &self.target_blake3, true);
+        push_json_kv_path(&mut out, "lastdb_path", &self.lastdb_path, true);
+        push_json_kv_path(&mut out, "lastal_path", &self.lastal_path, true);
+        push_json_kv_str(&mut out, "lastdb_version", &self.lastdb_version, true);
+        push_json_kv_str(&mut out, "lastal_version", &self.lastal_version, true);
+        push_json_kv_str_array(&mut out, "lastdb_args", &self.lastdb_args, true);
+        push_json_kv_str_array(&mut out, "lastal_args", &self.lastal_args, true);
+        push_json_kv_str(&mut out, "cache_key", &self.cache_key, true);
+        push_json_kv_path(&mut out, "cache_dir", &self.cache_dir, true);
+        let _ = writeln!(out, "  \"cache_hit\": {},", self.cache_hit);
+        let _ = writeln!(out, "  \"cpus\": {},", self.cpus);
+        push_json_kv_path(&mut out, "output_path", &self.output_path, false);
+        out.push_str("}\n");
+        out
+    }
+}
+
+/// Output artifact path and captured provenance returned by [`run_last_align`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AlignOutput {
+    pub last_path: PathBuf,
+    pub provenance: AlignProvenance,
+}
+
+/// Computes the streaming BLAKE3 hex digest of a file on disk without loading it into RAM.
+pub fn hash_file_blake3(path: &Path) -> Result<String, AlignError> {
+    let mut file = File::open(path).map_err(|source| AlignError::Fs {
+        context: "failed to open FASTA for hashing".to_string(),
+        path: path.to_path_buf(),
+        source,
+    })?;
+    let mut hasher = blake3::Hasher::new();
+    let mut buf = vec![0u8; HASH_BUF_CAPACITY];
+    loop {
+        match file.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                hasher.update(&buf[..n]);
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(source) => {
+                return Err(AlignError::Fs {
+                    context: "failed to read FASTA while hashing".to_string(),
+                    path: path.to_path_buf(),
+                    source,
+                });
+            }
+        }
+    }
+    Ok(hasher.finalize().to_hex().to_string())
+}
+
+/// Computes the content-addressed LAST index cache key from
+/// `(target_blake3, mode, lastdb_version, lastdb_args)` using length-prefixed BLAKE3 hashing.
+pub fn compute_index_cache_key(
+    target_blake3: &str,
+    mode: MoleculeMode,
+    lastdb_version: &str,
+    lastdb_args: &[&str],
+) -> String {
+    let mut hasher = blake3::Hasher::new();
+    update_len_prefixed(&mut hasher, CACHE_KEY_DOMAIN.as_bytes());
+    update_len_prefixed(&mut hasher, target_blake3.as_bytes());
+    update_len_prefixed(&mut hasher, mode.as_str().as_bytes());
+    update_len_prefixed(&mut hasher, lastdb_version.as_bytes());
+    let arg_count = lastdb_args.len() as u64;
+    hasher.update(&arg_count.to_le_bytes());
+    for arg in lastdb_args {
+        update_len_prefixed(&mut hasher, arg.as_bytes());
+    }
+    hasher.finalize().to_hex().to_string()
+}
+
+fn update_len_prefixed(hasher: &mut blake3::Hasher, bytes: &[u8]) {
+    let len = bytes.len() as u64;
+    hasher.update(&len.to_le_bytes());
+    hasher.update(bytes);
+}
+
+fn binary_filename(name: &'static str) -> String {
+    #[cfg(windows)]
+    {
+        format!("{name}.exe")
+    }
+    #[cfg(not(windows))]
+    {
+        name.to_string()
+    }
+}
+
+fn check_executable_file(name: &'static str, path: &Path) -> Result<(), AlignError> {
+    let meta = fs::metadata(path).map_err(|source| AlignError::BinaryNotExecutable {
+        name,
+        path: path.to_path_buf(),
+        reason: source.to_string(),
+    })?;
+    if !meta.is_file() {
+        return Err(AlignError::BinaryNotExecutable {
+            name,
+            path: path.to_path_buf(),
+            reason: "path is not a regular file".to_string(),
+        });
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if meta.permissions().mode() & 0o111 == 0 {
+            return Err(AlignError::BinaryNotExecutable {
+                name,
+                path: path.to_path_buf(),
+                reason: "file does not have executable permission bits set".to_string(),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn is_executable_candidate(path: &Path) -> bool {
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if meta.permissions().mode() & 0o111 == 0 {
+            return false;
+        }
+    }
+    true
+}
+
+fn find_binary(name: &'static str, last_dir: Option<&Path>) -> Result<PathBuf, AlignError> {
+    let filename = binary_filename(name);
+    if let Some(dir) = last_dir {
+        let candidate = dir.join(&filename);
+        if !candidate.exists() {
+            return Err(AlignError::BinaryNotFound {
+                name,
+                searched: format!("checked --last-dir {}", dir.display()),
+            });
+        }
+        check_executable_file(name, &candidate)?;
+        return Ok(candidate);
+    }
+
+    if let Some(path_var) = env::var_os("PATH") {
+        for entry in env::split_paths(&path_var) {
+            if entry.as_os_str().is_empty() {
+                continue;
+            }
+            let candidate = entry.join(&filename);
+            if is_executable_candidate(&candidate) {
+                return Ok(candidate);
+            }
+        }
+    }
+
+    Err(AlignError::BinaryNotFound {
+        name,
+        searched: "searched PATH".to_string(),
+    })
+}
+
+fn status_signal(status: ExitStatus) -> Option<i32> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        status.signal()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = status;
+        None
+    }
+}
+
+fn format_exit_desc(exit_code: Option<i32>, signal: Option<i32>) -> String {
+    match (exit_code, signal) {
+        (Some(code), _) => format!("exit code {code}"),
+        (None, Some(sig)) => format!("terminated by signal {sig}"),
+        (None, None) => "terminated abnormally".to_string(),
+    }
+}
+
+fn first_non_empty_line(bytes: &[u8]) -> Option<String> {
+    let text = String::from_utf8_lossy(bytes);
+    text.lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .map(ToOwned::to_owned)
+}
+
+fn retry_on_etxtbsy<T, F>(mut f: F) -> io::Result<T>
+where
+    F: FnMut() -> io::Result<T>,
+{
+    for attempt in 0..=MAX_ETXTBSY_RETRIES {
+        match f() {
+            Err(err)
+                if err.kind() == io::ErrorKind::ExecutableFileBusy
+                    && attempt < MAX_ETXTBSY_RETRIES =>
+            {
+                thread::sleep(ETXTBSY_RETRY_DELAY);
+            }
+            other => return other,
+        }
+    }
+    unreachable!("loop always returns on final attempt")
+}
+
+fn probe_version(program: &'static str, path: &Path) -> Result<String, AlignError> {
+    let output = retry_on_etxtbsy(|| {
+        Command::new(path)
+            .arg("--version")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+    })
+    .map_err(|source| AlignError::SpawnFailed {
+        program,
+        path: path.to_path_buf(),
+        source,
+    })?;
+
+    if !output.status.success() {
+        let code = output.status.code();
+        let sig = status_signal(output.status);
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Err(AlignError::VersionFailed {
+            program,
+            path: path.to_path_buf(),
+            exit_desc: format_exit_desc(code, sig),
+            stderr,
+        });
+    }
+
+    Ok(first_non_empty_line(&output.stdout)
+        .or_else(|| first_non_empty_line(&output.stderr))
+        .unwrap_or_else(|| "unknown".to_string()))
+}
+
+/// Discovers `lastdb` and `lastal` from `--last-dir` (without falling back to `PATH`) or from `PATH`,
+/// then probes `--version` on both executables.
+pub fn discover_last_binaries(last_dir: Option<&Path>) -> Result<LastBinaries, AlignError> {
+    let lastdb = find_binary("lastdb", last_dir)?;
+    let lastal = find_binary("lastal", last_dir)?;
+    let lastdb_version = probe_version("lastdb", &lastdb)?;
+    let lastal_version = probe_version("lastal", &lastal)?;
+    Ok(LastBinaries {
+        lastdb,
+        lastal,
+        lastdb_version,
+        lastal_version,
+    })
+}
+
+struct StagedDir {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl StagedDir {
+    fn create_in(parent: &Path, cache_key: &str) -> Result<Self, AlignError> {
+        let pid = std::process::id();
+        for _ in 0..MAX_TEMP_CREATE_ATTEMPTS {
+            let seq = STAGING_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let candidate = parent.join(format!(".tmp.{cache_key}.{pid}.{seq}"));
+            match fs::create_dir(&candidate) {
+                Ok(()) => {
+                    return Ok(Self {
+                        path: candidate,
+                        armed: true,
+                    });
+                }
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(source) => {
+                    return Err(AlignError::Fs {
+                        context: "failed to create LAST index staging directory".to_string(),
+                        path: candidate,
+                        source,
+                    });
+                }
+            }
+        }
+        Err(AlignError::Fs {
+            context: "exhausted unique staging directory names".to_string(),
+            path: parent.to_path_buf(),
+            source: io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "could not create unique staging directory",
+            ),
+        })
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for StagedDir {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+}
+
+struct StagedFile {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl StagedFile {
+    fn create_sibling(target: &Path, label: &str) -> Result<(Self, File), AlignError> {
+        let parent = match target.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
+        };
+        let pid = std::process::id();
+        for _ in 0..MAX_TEMP_CREATE_ATTEMPTS {
+            let seq = STAGING_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let candidate = parent.join(format!(".synten-{label}-{pid}-{seq}.tmp"));
+            match OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&candidate)
+            {
+                Ok(file) => {
+                    return Ok((
+                        Self {
+                            path: candidate,
+                            armed: true,
+                        },
+                        file,
+                    ));
+                }
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(source) => {
+                    return Err(AlignError::Fs {
+                        context: format!("failed to create staging file for {label}"),
+                        path: candidate,
+                        source,
+                    });
+                }
+            }
+        }
+        Err(AlignError::Fs {
+            context: format!("exhausted unique staging filenames for {label}"),
+            path: target.to_path_buf(),
+            source: io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "could not create unique staging file",
+            ),
+        })
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for StagedFile {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+fn ensure_parent_dir(path: &Path, context: &str) -> Result<(), AlignError> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|source| AlignError::Fs {
+                context: context.to_string(),
+                path: parent.to_path_buf(),
+                source,
+            })?;
+        }
+    }
+    Ok(())
+}
+
+fn ensure_cached_index(
+    bins: &LastBinaries,
+    subject_fasta: &Path,
+    mode: MoleculeMode,
+    cache_dir: &Path,
+    cache_key: &str,
+) -> Result<(PathBuf, bool), AlignError> {
+    let entry_dir = cache_dir.join(cache_key);
+    let final_prefix = entry_dir.join("db");
+    let final_marker = entry_dir.join("db.prj");
+
+    if final_marker.is_file() {
+        return Ok((final_prefix, true));
+    }
+
+    fs::create_dir_all(cache_dir).map_err(|source| AlignError::Fs {
+        context: "failed to create LAST index cache directory".to_string(),
+        path: cache_dir.to_path_buf(),
+        source,
+    })?;
+
+    let mut staged = StagedDir::create_in(cache_dir, cache_key)?;
+    let staged_prefix = staged.path().join("db");
+    let staged_marker = staged.path().join("db.prj");
+
+    let output = retry_on_etxtbsy(|| {
+        let mut cmd = Command::new(&bins.lastdb);
+        for arg in mode.lastdb_mode_args() {
+            cmd.arg(arg);
+        }
+        cmd.arg(&staged_prefix)
+            .arg(subject_fasta)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+    })
+    .map_err(|source| AlignError::SpawnFailed {
+        program: "lastdb",
+        path: bins.lastdb.clone(),
+        source,
+    })?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        return Err(AlignError::command_failed("lastdb", output.status, stderr));
+    }
+
+    if !staged_marker.is_file() {
+        return Err(AlignError::IncompleteIndex {
+            path: staged_marker,
+        });
+    }
+
+    match fs::rename(staged.path(), &entry_dir) {
+        Ok(()) => {
+            staged.disarm();
+            Ok((final_prefix, false))
+        }
+        Err(source) => {
+            // Concurrent builder may have populated the same content-addressed entry.
+            if final_marker.is_file() {
+                Ok((final_prefix, true))
+            } else {
+                Err(AlignError::Fs {
+                    context: "failed to commit LAST index cache entry".to_string(),
+                    path: entry_dir,
+                    source,
+                })
+            }
+        }
+    }
+}
+
+fn drain_bounded_stderr<R: Read>(mut reader: R) -> String {
+    let mut captured = Vec::new();
+    let mut truncated = false;
+    let mut buf = [0u8; 8192];
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                if captured.len() < MAX_STDERR_CAPTURE_BYTES {
+                    let remaining = MAX_STDERR_CAPTURE_BYTES - captured.len();
+                    let take = n.min(remaining);
+                    captured.extend_from_slice(&buf[..take]);
+                    if take < n {
+                        truncated = true;
+                    }
+                } else {
+                    truncated = true;
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    let mut text = String::from_utf8_lossy(&captured).into_owned();
+    if truncated {
+        text.push_str("\n... (stderr truncated)");
+    }
+    text
+}
+
+fn copy_stream<R: Read, W: Write>(mut reader: R, mut writer: W) -> io::Result<()> {
+    let mut buf = vec![0u8; STREAM_BUF_CAPACITY];
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) => return Ok(()),
+            Ok(n) => writer.write_all(&buf[..n])?,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+fn run_lastal_streaming(
+    bins: &LastBinaries,
+    db_prefix: &Path,
+    query_fasta: &Path,
+    cpus: usize,
+    compress: CompressMode,
+    output_base: &Path,
+) -> Result<(PathBuf, Vec<String>), AlignError> {
+    let codec = compress.resolve_for(ArtifactKind::BulkyAlignment);
+    let final_output = resolve_output_path(output_base, codec);
+    ensure_parent_dir(
+        &final_output,
+        "failed to create parent directory for LAST alignment output",
+    )?;
+
+    let (mut staged, file) = StagedFile::create_sibling(&final_output, "lastal")?;
+    let mut writer = wrap_writer(file, codec).map_err(|source| AlignError::Fs {
+        context: "failed to initialize compressed alignment writer".to_string(),
+        path: staged.path().to_path_buf(),
+        source,
+    })?;
+
+    let cpus_str = cpus.to_string();
+    let lastal_args_display = vec![
+        "-u".to_string(),
+        "0".to_string(),
+        "-i1M".to_string(),
+        "-f".to_string(),
+        "BlastTab".to_string(),
+        "-P".to_string(),
+        cpus_str.clone(),
+        db_prefix.to_string_lossy().into_owned(),
+        query_fasta.to_string_lossy().into_owned(),
+    ];
+
+    let mut child = retry_on_etxtbsy(|| {
+        Command::new(&bins.lastal)
+            .args(["-u", "0", "-i1M", "-f", "BlastTab", "-P", &cpus_str])
+            .arg(db_prefix)
+            .arg(query_fasta)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+    })
+    .map_err(|source| AlignError::SpawnFailed {
+        program: "lastal",
+        path: bins.lastal.clone(),
+        source,
+    })?;
+
+    let child_stdout = child
+        .stdout
+        .take()
+        .expect("lastal stdout was configured as Stdio::piped()");
+    let child_stderr = child
+        .stderr
+        .take()
+        .expect("lastal stderr was configured as Stdio::piped()");
+
+    let (copy_result, stderr_text) = thread::scope(|scope| {
+        let stderr_handle = scope.spawn(|| drain_bounded_stderr(child_stderr));
+        let copy_res = copy_stream(child_stdout, &mut writer);
+        let stderr_str = stderr_handle.join().unwrap_or_default();
+        (copy_res, stderr_str)
+    });
+
+    if copy_result.is_err() {
+        let _ = child.kill();
+    }
+
+    let status = child.wait().map_err(|source| AlignError::Fs {
+        context: "failed to wait for lastal child process".to_string(),
+        path: bins.lastal.clone(),
+        source,
+    })?;
+
+    if !status.success() {
+        // Drop writer before StagedFile drops so the file handle is closed cleanly.
+        drop(writer);
+        return Err(AlignError::command_failed("lastal", status, stderr_text));
+    }
+
+    if let Err(source) = copy_result {
+        drop(writer);
+        return Err(AlignError::Fs {
+            context: "failed while streaming lastal stdout to disk".to_string(),
+            path: staged.path().to_path_buf(),
+            source,
+        });
+    }
+
+    writer.finish().map_err(|source| AlignError::Fs {
+        context: "failed to finalize alignment output stream".to_string(),
+        path: staged.path().to_path_buf(),
+        source,
+    })?;
+
+    fs::rename(staged.path(), &final_output).map_err(|source| AlignError::Fs {
+        context: "failed to commit alignment output file".to_string(),
+        path: final_output.clone(),
+        source,
+    })?;
+    staged.disarm();
+
+    Ok((final_output, lastal_args_display))
+}
+
+fn write_provenance_json(path: &Path, provenance: &AlignProvenance) -> Result<(), AlignError> {
+    ensure_parent_dir(
+        path,
+        "failed to create parent directory for provenance JSON",
+    )?;
+    let (mut staged, mut file) = StagedFile::create_sibling(path, "provenance")?;
+    let json = provenance.to_json();
+    file.write_all(json.as_bytes())
+        .and_then(|()| file.flush())
+        .map_err(|source| AlignError::Fs {
+            context: "failed to write provenance JSON".to_string(),
+            path: staged.path().to_path_buf(),
+            source,
+        })?;
+    drop(file);
+    fs::rename(staged.path(), path).map_err(|source| AlignError::Fs {
+        context: "failed to commit provenance JSON file".to_string(),
+        path: path.to_path_buf(),
+        source,
+    })?;
+    staged.disarm();
+    Ok(())
+}
+
+/// Runs live upstream LAST (`lastdb` on subject `B` with content-addressed index cache, then
+/// `lastal` with query `A` streaming through `--compress` to an atomic output file) and emits
+/// provenance diagnostics to stderr (plus an optional JSON sidecar).
+pub fn run_last_align(config: &AlignConfig) -> Result<AlignOutput, AlignError> {
+    if config.cpus == 0 {
+        return Err(AlignError::InvalidCpus(0));
+    }
+    if !config.query_fasta.is_file() {
+        return Err(AlignError::MissingFasta {
+            role: "query",
+            path: config.query_fasta.clone(),
+        });
+    }
+    if !config.subject_fasta.is_file() {
+        return Err(AlignError::MissingFasta {
+            role: "subject",
+            path: config.subject_fasta.clone(),
+        });
+    }
+
+    let bins = discover_last_binaries(config.last_dir.as_deref())?;
+    let target_blake3 = hash_file_blake3(&config.subject_fasta)?;
+    let cache_key = compute_index_cache_key(
+        &target_blake3,
+        config.mode,
+        &bins.lastdb_version,
+        config.mode.lastdb_mode_args(),
+    );
+    let cache_dir = config.cache_dir.clone().unwrap_or_else(default_cache_dir);
+
+    let (db_prefix, cache_hit) = ensure_cached_index(
+        &bins,
+        &config.subject_fasta,
+        config.mode,
+        &cache_dir,
+        &cache_key,
+    )?;
+
+    let mut lastdb_args: Vec<String> = config
+        .mode
+        .lastdb_mode_args()
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+    lastdb_args.push(db_prefix.to_string_lossy().into_owned());
+    lastdb_args.push(config.subject_fasta.to_string_lossy().into_owned());
+
+    let (output_path, lastal_args) = run_lastal_streaming(
+        &bins,
+        &db_prefix,
+        &config.query_fasta,
+        config.cpus,
+        config.compress,
+        &config.output_base,
+    )?;
+
+    let provenance = AlignProvenance {
+        synten_version: env!("CARGO_PKG_VERSION").to_string(),
+        mode: config.mode,
+        query_fasta: config.query_fasta.clone(),
+        subject_fasta: config.subject_fasta.clone(),
+        target_blake3,
+        lastdb_path: bins.lastdb,
+        lastal_path: bins.lastal,
+        lastdb_version: bins.lastdb_version,
+        lastal_version: bins.lastal_version,
+        lastdb_args,
+        lastal_args,
+        cache_key,
+        cache_dir,
+        cache_hit,
+        cpus: config.cpus,
+        output_path: output_path.clone(),
+    };
+
+    eprintln!(
+        "synten align: mode={} lastdb_version={:?} lastal_version={:?} target_blake3={} cache={} cache_key={} lastdb_args={:?} lastal_args={:?} output={}",
+        provenance.mode.as_str(),
+        provenance.lastdb_version,
+        provenance.lastal_version,
+        provenance.target_blake3,
+        if provenance.cache_hit { "hit" } else { "miss" },
+        provenance.cache_key,
+        provenance.lastdb_args,
+        provenance.lastal_args,
+        provenance.output_path.display(),
+    );
+
+    if let Some(prov_path) = &config.provenance_path {
+        write_provenance_json(prov_path, &provenance)?;
+    }
+
+    Ok(AlignOutput {
+        last_path: output_path,
+        provenance,
+    })
+}
+
+fn push_json_escaped(out: &mut String, s: &str) {
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\u{08}' => out.push_str("\\b"),
+            '\u{0C}' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+fn push_json_kv_str(out: &mut String, key: &str, value: &str, trailing_comma: bool) {
+    out.push_str("  ");
+    push_json_escaped(out, key);
+    out.push_str(": ");
+    push_json_escaped(out, value);
+    if trailing_comma {
+        out.push(',');
+    }
+    out.push('\n');
+}
+
+fn push_json_kv_path(out: &mut String, key: &str, path: &Path, trailing_comma: bool) {
+    let text = path.to_string_lossy();
+    push_json_kv_str(out, key, &text, trailing_comma);
+}
+
+fn push_json_kv_str_array(out: &mut String, key: &str, values: &[String], trailing_comma: bool) {
+    out.push_str("  ");
+    push_json_escaped(out, key);
+    out.push_str(": [");
+    for (idx, value) in values.iter().enumerate() {
+        if idx > 0 {
+            out.push_str(", ");
+        }
+        push_json_escaped(out, value);
+    }
+    out.push(']');
+    if trailing_comma {
+        out.push(',');
+    }
+    out.push('\n');
+}

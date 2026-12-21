@@ -937,29 +937,43 @@ fn ortholog_missing_saved_last_or_force_align_fails_with_actionable_error() {
     let dir = TempDir::new().expect("tempdir");
     copy_fixture_files("cross_small", &["A.bed", "B.bed"], dir.path());
 
-    // Missing saved A.B.last[.zst|.gz]
+    // Missing saved A.B.last[.zst|.gz] without explicit --dbtype/--mode -> exit 2 with hint.
     let out_missing = synten_cmd(dir.path())
         .args(["catalog", "ortholog", "A", "B"])
         .output()
         .expect("run missing last");
-    assert_eq!(out_missing.status.code(), Some(1));
+    assert_eq!(out_missing.status.code(), Some(2));
     let stderr = String::from_utf8_lossy(&out_missing.stderr);
     assert!(
-        stderr.contains("A.B.last") && stderr.contains("M2"),
-        "expected actionable missing .last diagnostic, got: {stderr}"
+        stderr.contains("A.B.last")
+            && stderr.contains("--dbtype")
+            && stderr.contains("--jcvi-compat"),
+        "expected actionable missing .last / mode diagnostic, got: {stderr}"
     );
 
-    // Present A.B.last but --force-align requested
+    // Present A.B.last with --force-align and no explicit mode -> exit 2 with hint.
     copy_fixture_files("cross_small", &["A.B.last"], dir.path());
     let out_force = synten_cmd(dir.path())
         .args(["ortholog", "A", "B", "--force-align"])
         .output()
         .expect("run force-align");
-    assert_eq!(out_force.status.code(), Some(1));
+    assert_eq!(out_force.status.code(), Some(2));
     let stderr_force = String::from_utf8_lossy(&out_force.stderr);
     assert!(
-        stderr_force.contains("--force-align") && stderr_force.contains("M2"),
-        "expected actionable --force-align diagnostic, got: {stderr_force}"
+        stderr_force.contains("A.B.last") && stderr_force.contains("--dbtype"),
+        "expected actionable --force-align mode diagnostic, got: {stderr_force}"
+    );
+
+    // Explicit --dbtype prot with missing FASTA -> exit 1 with actionable FASTA diagnostic.
+    let out_missing_fasta = synten_cmd(dir.path())
+        .args(["ortholog", "A", "B", "--force-align", "--dbtype", "prot"])
+        .output()
+        .expect("run force-align missing fasta");
+    assert_eq!(out_missing_fasta.status.code(), Some(1));
+    let stderr_fasta = String::from_utf8_lossy(&out_missing_fasta.stderr);
+    assert!(
+        stderr_fasta.contains("A.pep"),
+        "expected missing query FASTA diagnostic, got: {stderr_fasta}"
     );
 }
 

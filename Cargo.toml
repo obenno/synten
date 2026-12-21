@@ -19,6 +19,7 @@ name = "synten"
 path = "src/main.rs"
 
 [dependencies]
+blake3 = { version = "1", features = ["pure"] }
 clap = { version = "4", features = ["derive"] }
 flate2 = "1"
 rayon = "1"
