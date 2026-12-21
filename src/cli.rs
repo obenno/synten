@@ -1,5 +1,6 @@
 //! CLI entry point, JCVI MCscan subcommand mimicry, flat aliases, and exit status handling.
 
+use std::collections::HashSet;
 use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -13,12 +14,17 @@ use crate::filter::{
     filter_blast_file, is_self_comparison,
 };
 use crate::io::{
-    BedIndex, BedParseOptions, CompressMode, IoError, resolve_existing_input_path,
+    BedIndex, BedParseOptions, CompressMode, IoError, read_anchors, resolve_existing_input_path,
     strip_compression_ext,
 };
 use crate::liftover::{DEFAULT_DIST as LIFTOVER_DEFAULT_DIST, LiftoverConfig, liftover_to_file};
 use crate::quota::{
     DEFAULT_NM as QUOTA_DEFAULT_NM, QuotaConfig, QuotaError, QuotaRatio, quota_anchors_file,
+};
+use crate::report::{
+    ReportError, ScreenConfig, SimpleConfig, compute_depth, default_simple_path,
+    format_depth_report, format_summary_report, parse_ids_file, screen_to_file, simple_to_file,
+    summarize_anchors_file, write_depth_file,
 };
 use crate::scan::{
     DEFAULT_DIST as SCAN_DEFAULT_DIST, DEFAULT_INTRABOUND, DEFAULT_MIN_SIZE, ScanConfig, ScanError,
@@ -64,6 +70,12 @@ impl From<QuotaError> for CliError {
             }
             other => Self::Runtime(other.to_string()),
         }
+    }
+}
+
+impl From<ReportError> for CliError {
+    fn from(err: ReportError) -> Self {
+        Self::Runtime(err.to_string())
     }
 }
 
@@ -147,6 +159,18 @@ enum Command {
 
     /// Screen synteny blocks under a `QUOTA-ALIGN` depth ratio (`--quota=qa:qb`).
     Quota(QuotaArgs),
+
+    /// Flat alias for `synteny screen`: filter synteny anchor blocks and optionally emit `.simple`.
+    Screen(ScreenArgs),
+
+    /// Flat alias for `synteny simple`: emit 6-column simplified synteny block table.
+    Simple(SimpleArgs),
+
+    /// Flat alias for `synteny depth`: compute sweep-line genome coverage depth and 0.9 peak.
+    Depth(DepthArgs),
+
+    /// Flat alias for `synteny summary`: print block and anchor summary statistics.
+    Summary(SummaryArgs),
 }
 
 #[derive(Debug, Args)]
@@ -302,6 +326,18 @@ enum SyntenySubcommand {
 
     /// Rescue nearby raw BlastTab hits under Manhattan (L1) distance and synchronize anchor scores.
     Liftover(LiftoverArgs),
+
+    /// Filter synteny anchor blocks by IDs, chromosomes, size, span, or self-diagonal distance.
+    Screen(ScreenArgs),
+
+    /// Emit 6-column simplified synteny block table with span score and OLS orientation.
+    Simple(SimpleArgs),
+
+    /// Compute sweep-line genome syntenic coverage depth, histogram, and 0.9 cumulative peak.
+    Depth(DepthArgs),
+
+    /// Summarize block counts, anchor counts, and raw/non-redundant block size distributions.
+    Summary(SummaryArgs),
 }
 
 #[derive(Debug, Args)]
@@ -413,10 +449,18 @@ fn dispatch(cli: Cli) -> Result<(), CliError> {
         Command::Synteny(cmd) => match cmd.subcommand {
             SyntenySubcommand::Scan(args) => run_scan(&cli.global, &args),
             SyntenySubcommand::Liftover(args) => run_liftover(&cli.global, &args),
+            SyntenySubcommand::Screen(args) => run_screen(&cli.global, &args),
+            SyntenySubcommand::Simple(args) => run_simple(&cli.global, &args),
+            SyntenySubcommand::Depth(args) => run_depth(&cli.global, &args),
+            SyntenySubcommand::Summary(args) => run_summary(&args),
         },
         Command::Scan(args) => run_scan(&cli.global, &args),
         Command::Liftover(args) => run_liftover(&cli.global, &args),
         Command::Quota(args) => run_quota(&cli.global, &args),
+        Command::Screen(args) => run_screen(&cli.global, &args),
+        Command::Simple(args) => run_simple(&cli.global, &args),
+        Command::Depth(args) => run_depth(&cli.global, &args),
+        Command::Summary(args) => run_summary(&args),
     }
 }
 
@@ -870,6 +914,10 @@ fn run_liftover(global: &GlobalOpts, args: &LiftoverArgs) -> Result<(), CliError
     Ok(())
 }
 
+// ---------------------------------------------------------------------------
+// Quota subcommand (`quota`) — M3.1 (#9)
+// ---------------------------------------------------------------------------
+
 #[derive(Debug, Args)]
 struct QuotaArgs {
     /// Input `.anchors` file (plain, `.zst`, or `.gz`).
@@ -919,6 +967,264 @@ fn run_quota(global: &GlobalOpts, args: &QuotaArgs) -> Result<(), CliError> {
     Ok(())
 }
 
+// ---------------------------------------------------------------------------
+// Reporting subcommands (`screen`, `simple`, `depth`, `summary`) — M3.3 (#11)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Args)]
+struct ScreenArgs {
+    /// Input `.anchors` / `.lifted.anchors` file (plain, `.zst`, or `.gz`).
+    anchors: PathBuf,
+
+    /// Output screened `.anchors` file path.
+    output: PathBuf,
+
+    #[command(flatten)]
+    beds: BedArgs,
+
+    /// File containing comma- or whitespace-separated 0-based block IDs to retain.
+    #[arg(long, value_name = "PATH")]
+    ids: Option<PathBuf>,
+
+    /// Comma-separated list of allowed chromosome/seqid names (both query and subject must match).
+    #[arg(long, value_name = "LIST")]
+    seqids: Option<String>,
+
+    /// Comma-separated list of allowed `chrA:chrB` chromosome pairs.
+    #[arg(long, value_name = "LIST")]
+    seqpairs: Option<String>,
+
+    /// Minimum number of anchors per block (`block.len() >= minsize`).
+    #[arg(
+        long = "minsize",
+        alias = "min_size",
+        alias = "min-size",
+        default_value_t = 0
+    )]
+    minsize: usize,
+
+    /// Minimum gene-rank span on both query and subject sides (`aspan >= minspan && bspan >= minspan`).
+    #[arg(
+        long = "minspan",
+        alias = "min_span",
+        alias = "min-span",
+        default_value_t = 0
+    )]
+    minspan: usize,
+
+    /// Minimum same-chromosome range distance on Self Comparison (`0` disables filtering).
+    #[arg(long, default_value_t = DEFAULT_INTRABOUND)]
+    intrabound: u32,
+
+    /// Also emit `<output_no_ext>.simple` (with `--noheader`).
+    #[arg(long)]
+    simple: bool,
+}
+
+#[derive(Debug, Args)]
+struct SimpleArgs {
+    /// Input `.anchors` / `.lifted.anchors` file (plain, `.zst`, or `.gz`).
+    anchors: PathBuf,
+
+    #[command(flatten)]
+    beds: BedArgs,
+
+    /// Suppress the header line in the emitted `.simple` table.
+    #[arg(long = "noheader", alias = "no-header", alias = "no_header")]
+    noheader: bool,
+
+    /// Output `.simple` file path (defaults to `<anchors_stem>.simple`).
+    #[arg(short = 'o', long = "output", value_name = "PATH")]
+    output: Option<PathBuf>,
+}
+
+#[derive(Debug, Args)]
+struct DepthArgs {
+    /// Input `.anchors` / `.lifted.anchors` file (plain, `.zst`, or `.gz`).
+    anchors: PathBuf,
+
+    #[command(flatten)]
+    beds: BedArgs,
+
+    /// Optional output path for per-gene syntenic depth (`<gene_id>\t<depth>`).
+    #[arg(
+        long = "depthfile",
+        alias = "depth-file",
+        alias = "depth_file",
+        value_name = "PATH"
+    )]
+    depthfile: Option<PathBuf>,
+
+    /// Accepted as a silent no-op for JCVI CLI compatibility (plotting is out of scope).
+    #[arg(long)]
+    histogram: bool,
+}
+
+#[derive(Debug, Args)]
+struct SummaryArgs {
+    /// Input `.anchors` / `.lifted.anchors` file (plain, `.zst`, or `.gz`).
+    anchors: PathBuf,
+}
+
+fn parse_seqids_arg(raw: &str) -> Result<HashSet<String>, CliError> {
+    let set: HashSet<String> = raw
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect();
+    if set.is_empty() {
+        return Err(CliError::Usage(
+            "invalid --seqids value: expected a non-empty comma-separated list of chromosome names"
+                .to_string(),
+        ));
+    }
+    Ok(set)
+}
+
+fn parse_seqpairs_arg(raw: &str) -> Result<HashSet<(String, String)>, CliError> {
+    let mut set = HashSet::new();
+    for entry in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        let mut parts = entry.split(':');
+        let a = parts.next().map(str::trim).unwrap_or_default();
+        let b = parts.next().map(str::trim).unwrap_or_default();
+        let extra = parts.next();
+        if a.is_empty() || b.is_empty() || extra.is_some() {
+            return Err(CliError::Usage(format!(
+                "invalid --seqpairs entry '{entry}': expected 'chrA:chrB' pairs separated by commas"
+            )));
+        }
+        set.insert((a.to_string(), b.to_string()));
+    }
+    if set.is_empty() {
+        return Err(CliError::Usage(
+            "invalid --seqpairs value: expected at least one 'chrA:chrB' pair".to_string(),
+        ));
+    }
+    Ok(set)
+}
+
+fn bed_genome_label(path: &Path) -> String {
+    let stripped = strip_compression_ext(path);
+    stripped
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| path.display().to_string())
+}
+
+fn run_screen(global: &GlobalOpts, args: &ScreenArgs) -> Result<(), CliError> {
+    let seqids = match &args.seqids {
+        Some(raw) => Some(parse_seqids_arg(raw)?),
+        None => None,
+    };
+    let seqpairs = match &args.seqpairs {
+        Some(raw) => Some(parse_seqpairs_arg(raw)?),
+        None => None,
+    };
+    let ids = match &args.ids {
+        Some(path) => Some(parse_ids_file(path)?),
+        None => None,
+    };
+
+    global.ensure_out_dir()?;
+    let beds = resolve_and_load_beds(global, &args.beds, &[&args.anchors, &args.output])?;
+    let output_path = resolve_explicit_output(global.out_dir.as_deref(), &args.output);
+
+    let config = ScreenConfig {
+        ids,
+        seqids,
+        seqpairs,
+        minsize: args.minsize,
+        minspan: args.minspan,
+        intrabound: args.intrabound,
+        is_self: beds.is_self,
+        emit_simple: args.simple,
+        jcvi_compat: global.jcvi_compat,
+    };
+
+    screen_to_file(
+        &args.anchors,
+        &output_path,
+        &beds.qbed,
+        beds.sbed(),
+        &config,
+    )?;
+    Ok(())
+}
+
+fn run_simple(global: &GlobalOpts, args: &SimpleArgs) -> Result<(), CliError> {
+    global.ensure_out_dir()?;
+    let beds = resolve_and_load_beds(global, &args.beds, &[&args.anchors])?;
+
+    let output_path = match &args.output {
+        Some(path) => resolve_explicit_output(global.out_dir.as_deref(), path),
+        None => {
+            let default_path = default_simple_path(&args.anchors);
+            match global.out_dir.as_deref() {
+                Some(dir) => match default_path.file_name() {
+                    Some(name) => dir.join(name),
+                    None => default_path,
+                },
+                None => default_path,
+            }
+        }
+    };
+
+    let config = SimpleConfig {
+        noheader: args.noheader,
+        jcvi_compat: global.jcvi_compat,
+    };
+
+    simple_to_file(
+        &args.anchors,
+        &output_path,
+        &beds.qbed,
+        beds.sbed(),
+        &config,
+    )?;
+    Ok(())
+}
+
+fn run_depth(global: &GlobalOpts, args: &DepthArgs) -> Result<(), CliError> {
+    let _ = args.histogram;
+    global.ensure_out_dir()?;
+
+    let (qbed_path, sbed_path) = resolve_bed_paths(
+        args.beds.qbed.as_deref(),
+        args.beds.sbed.as_deref(),
+        &[&args.anchors],
+    )?;
+    let is_self = is_self_comparison(&qbed_path, &sbed_path, global.is_self);
+    let beds = load_beds(&qbed_path, &sbed_path, is_self, global.bed_options())?;
+    let blocks = read_anchors(&args.anchors)?;
+
+    let result = compute_depth(&blocks, &beds.qbed, beds.sbed(), beds.is_self)?;
+
+    if let Some(depthfile) = &args.depthfile {
+        let out_path = resolve_explicit_output(global.out_dir.as_deref(), depthfile);
+        write_depth_file(&out_path, &beds.qbed, &result.query)?;
+    }
+
+    let qlabel = bed_genome_label(&qbed_path);
+    let slabel = if beds.is_self {
+        None
+    } else {
+        Some(bed_genome_label(&sbed_path))
+    };
+    print!(
+        "{}",
+        format_depth_report(&result, &qlabel, slabel.as_deref())
+    );
+    Ok(())
+}
+
+fn run_summary(args: &SummaryArgs) -> Result<(), CliError> {
+    let report = summarize_anchors_file(&args.anchors)?;
+    print!("{}", format_summary_report(&report));
+    Ok(())
+}
 #[cfg(test)]
 mod tests {
     use super::*;
