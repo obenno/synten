@@ -21,6 +21,11 @@ use crate::io::{
     strip_compression_ext,
 };
 use crate::liftover::{DEFAULT_DIST as LIFTOVER_DEFAULT_DIST, LiftoverConfig, liftover_to_file};
+use crate::project::{
+    CscoreConfig, DEFAULT_ITER as PROJECT_DEFAULT_ITER, DEFAULT_NM as PROJECT_DEFAULT_NM,
+    DEFAULT_RBH_CUTOFF, McscanConfig, ProjectError, cscore_file, default_blocks_path,
+    default_cscore_path, make_ortholog, mcscan_to_file,
+};
 use crate::quota::{
     DEFAULT_NM as QUOTA_DEFAULT_NM, QuotaConfig, QuotaError, QuotaRatio, quota_anchors_file,
 };
@@ -88,6 +93,17 @@ impl From<QuotaError> for CliError {
 impl From<ReportError> for CliError {
     fn from(err: ReportError) -> Self {
         Self::Runtime(err.to_string())
+    }
+}
+
+impl From<ProjectError> for CliError {
+    fn from(err: ProjectError) -> Self {
+        match err {
+            ProjectError::InvalidIter(_) | ProjectError::InvalidCutoff(_) => {
+                Self::Usage(err.to_string())
+            }
+            other => Self::Runtime(other.to_string()),
+        }
     }
 }
 
@@ -171,6 +187,12 @@ enum Command {
 
     /// Screen synteny blocks under a `QUOTA-ALIGN` depth ratio (`--quota=qa:qb`).
     Quota(QuotaArgs),
+
+    /// Flat alias for `synteny mcscan`: project synteny blocks onto pivot genome tracks.
+    Mcscan(McscanArgs),
+
+    /// Extract strict reciprocal-best-hit (RBH) pairs from raw BlastTab alignments.
+    Cscore(CscoreArgs),
 
     /// Flat alias for `synteny screen`: filter synteny anchor blocks and optionally emit `.simple`.
     Screen(ScreenArgs),
@@ -339,6 +361,10 @@ struct OrthologArgs {
     /// Optional `QUOTA-ALIGN` ratio (`qa:qb`) applied post-liftover with `--screen` enabled.
     #[arg(long, value_name = "QA:QB")]
     quota: Option<String>,
+
+    /// Run full bidirectional 1:1 ortholog projection and strict RBH recruitment (`A.B.ortholog`, `B.A.ortholog`).
+    #[arg(long)]
+    full: bool,
 }
 
 #[derive(Debug, Args)]
@@ -354,6 +380,9 @@ enum SyntenySubcommand {
 
     /// Rescue nearby raw BlastTab hits under Manhattan (L1) distance and synchronize anchor scores.
     Liftover(LiftoverArgs),
+
+    /// Project synteny blocks onto a pivot reference BED via iterative 1D weighted interval DP.
+    Mcscan(McscanArgs),
 
     /// Filter synteny anchor blocks by IDs, chromosomes, size, span, or self-diagonal distance.
     Screen(ScreenArgs),
@@ -477,6 +506,7 @@ fn dispatch(cli: Cli) -> Result<(), CliError> {
         Command::Synteny(cmd) => match cmd.subcommand {
             SyntenySubcommand::Scan(args) => run_scan(&cli.global, &args),
             SyntenySubcommand::Liftover(args) => run_liftover(&cli.global, &args),
+            SyntenySubcommand::Mcscan(args) => run_mcscan(&cli.global, &args),
             SyntenySubcommand::Screen(args) => run_screen(&cli.global, &args),
             SyntenySubcommand::Simple(args) => run_simple(&cli.global, &args),
             SyntenySubcommand::Depth(args) => run_depth(&cli.global, &args),
@@ -485,6 +515,8 @@ fn dispatch(cli: Cli) -> Result<(), CliError> {
         Command::Scan(args) => run_scan(&cli.global, &args),
         Command::Liftover(args) => run_liftover(&cli.global, &args),
         Command::Quota(args) => run_quota(&cli.global, &args),
+        Command::Mcscan(args) => run_mcscan(&cli.global, &args),
+        Command::Cscore(args) => run_cscore(&cli.global, &args),
         Command::Screen(args) => run_screen(&cli.global, &args),
         Command::Simple(args) => run_simple(&cli.global, &args),
         Command::Depth(args) => run_depth(&cli.global, &args),
@@ -701,6 +733,122 @@ fn run_ortholog(global: &GlobalOpts, args: &OrthologArgs) -> Result<(), CliError
         &filtered_base,
         &filter_config,
     )?;
+
+    if args.full {
+        let scan_min_size = if global.jcvi_compat {
+            DEFAULT_MIN_SIZE
+        } else {
+            args.scan.min_size
+        };
+        let scan_config = ScanConfig {
+            dist: args.scan.dist,
+            min_size: scan_min_size,
+            intrabound: args.scan.intrabound,
+            is_self: beds.is_self,
+            jcvi_compat: global.jcvi_compat,
+            ignore_zero_anchor: args.scan.ignore_zero_anchor,
+        };
+        scan_to_file(
+            &filter_out.filtered_path,
+            &anchors_path,
+            &beds.qbed,
+            beds.sbed(),
+            &scan_config,
+        )?;
+
+        let quota_config = QuotaConfig {
+            ratio: QuotaRatio::new(1, 1)?,
+            nm: QUOTA_DEFAULT_NM,
+            is_self: beds.is_self,
+            screen: true,
+        };
+        let (_, _ids_path, screened_opt) = quota_anchors_file(
+            &anchors_path,
+            &beds.qbed,
+            beds.sbed(),
+            &quota_config,
+            global.out_dir.as_deref(),
+        )?;
+        let screened_anchors_path =
+            screened_opt.expect("quota_anchors_file with screen=true emits screened anchors");
+
+        let lifted_1x1_path = default_lifted_anchors_path(&screened_anchors_path);
+        let full_liftover_dist = if global.jcvi_compat {
+            args.scan.dist
+        } else {
+            args.liftover_dist.unwrap_or(args.scan.dist)
+        };
+        let liftover_config = LiftoverConfig {
+            dist: full_liftover_dist,
+            is_self: beds.is_self,
+            self_remove: args.raw.self_remove,
+            no_strip_names: args.raw.no_strip_names,
+        };
+        liftover_to_file(
+            &last_path,
+            &screened_anchors_path,
+            &lifted_1x1_path,
+            &beds.qbed,
+            beds.sbed(),
+            &liftover_config,
+        )?;
+
+        let ab_blocks_path = resolve_explicit_output(
+            global.out_dir.as_deref(),
+            &join_pair_filename(a_name, b_name, ".1x1.blocks"),
+        );
+        let ba_blocks_path = resolve_explicit_output(
+            global.out_dir.as_deref(),
+            &join_pair_filename(b_name, a_name, ".1x1.blocks"),
+        );
+        let mcscan_config = McscanConfig {
+            iter: 1,
+            nm: PROJECT_DEFAULT_NM,
+        };
+        mcscan_to_file(
+            &beds.qbed,
+            &lifted_1x1_path,
+            &ab_blocks_path,
+            &mcscan_config,
+        )?;
+        if !(beds.is_self && ab_blocks_path == ba_blocks_path) {
+            mcscan_to_file(
+                beds.sbed(),
+                &lifted_1x1_path,
+                &ba_blocks_path,
+                &mcscan_config,
+            )?;
+        }
+
+        let rbh_path = resolve_explicit_output(
+            global.out_dir.as_deref(),
+            &join_pair_filename(a_name, b_name, ".rbh"),
+        );
+        let cscore_config = CscoreConfig {
+            cutoff: DEFAULT_RBH_CUTOFF,
+            no_strip_names: if global.jcvi_compat {
+                false
+            } else {
+                args.raw.no_strip_names
+            },
+        };
+        cscore_file(&last_path, &rbh_path, &cscore_config)?;
+
+        let ab_ortholog_path = resolve_explicit_output(
+            global.out_dir.as_deref(),
+            &join_pair_filename(a_name, b_name, ".ortholog"),
+        );
+        let ba_ortholog_path = resolve_explicit_output(
+            global.out_dir.as_deref(),
+            &join_pair_filename(b_name, a_name, ".ortholog"),
+        );
+        make_ortholog(&ab_blocks_path, &rbh_path, &ab_ortholog_path)?;
+        if !(beds.is_self && ab_ortholog_path == ba_ortholog_path) {
+            make_ortholog(&ba_blocks_path, &rbh_path, &ba_ortholog_path)?;
+        }
+
+        return Ok(());
+    }
 
     let scan_config = ScanConfig {
         dist: args.scan.dist,
@@ -1301,6 +1449,85 @@ fn run_summary(args: &SummaryArgs) -> Result<(), CliError> {
     print!("{}", format_summary_report(&report));
     Ok(())
 }
+
+// ---------------------------------------------------------------------------
+// Projection & RBH subcommands (`mcscan`, `cscore`) — M3.2 (#10)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Args)]
+struct McscanArgs {
+    /// Pivot reference genome BED file (plain, `.zst`, or `.gz`).
+    bed: PathBuf,
+
+    /// Input `.anchors` / `.lifted.anchors` file (plain, `.zst`, or `.gz`).
+    anchors: PathBuf,
+
+    /// Maximum number of non-overlapping projected tracks (`>= 1`).
+    #[arg(long, default_value_t = PROJECT_DEFAULT_ITER)]
+    iter: usize,
+
+    /// Tip-clipping threshold (`qmax - qmin >= 2 * Nm` clips `Nm / 2` from each end).
+    #[arg(long = "Nm", alias = "nm", default_value_t = PROJECT_DEFAULT_NM)]
+    nm: u32,
+
+    /// Output `.blocks` file path (defaults to `<anchors_stem>.blocks`).
+    #[arg(short = 'o', long = "output", value_name = "PATH")]
+    output: Option<PathBuf>,
+}
+
+#[derive(Debug, Args)]
+struct CscoreArgs {
+    /// Input raw BlastTab file (`.last`, `.last.zst`, or `.last.gz`).
+    blast: PathBuf,
+
+    /// Strict minimum C-score cutoff (`score / max(best_q, best_s) > cutoff`).
+    #[arg(long, default_value_t = DEFAULT_RBH_CUTOFF)]
+    cutoff: f64,
+
+    /// Preserve raw gene IDs without stripping `|...` or single-character `.N` suffixes.
+    #[arg(long = "no_strip_names", alias = "no-strip-names")]
+    no_strip_names: bool,
+
+    /// Output `.rbh` / `.cscore` file path (defaults to `<blast>.cscore`).
+    #[arg(short = 'o', long = "output", value_name = "PATH")]
+    output: Option<PathBuf>,
+}
+
+fn run_mcscan(global: &GlobalOpts, args: &McscanArgs) -> Result<(), CliError> {
+    let config = McscanConfig {
+        iter: args.iter,
+        nm: args.nm,
+    };
+    config.validate()?;
+    global.ensure_out_dir()?;
+
+    let bed = BedIndex::from_path(&args.bed, global.bed_options())?;
+    let output_path = match &args.output {
+        Some(path) => resolve_explicit_output(global.out_dir.as_deref(), path),
+        None => default_blocks_path(&args.anchors, global.out_dir.as_deref()),
+    };
+
+    mcscan_to_file(&bed, &args.anchors, &output_path, &config)?;
+    Ok(())
+}
+
+fn run_cscore(global: &GlobalOpts, args: &CscoreArgs) -> Result<(), CliError> {
+    let config = CscoreConfig {
+        cutoff: args.cutoff,
+        no_strip_names: args.no_strip_names,
+    };
+    config.validate()?;
+    global.ensure_out_dir()?;
+
+    let output_path = match &args.output {
+        Some(path) => resolve_explicit_output(global.out_dir.as_deref(), path),
+        None => default_cscore_path(&args.blast, global.out_dir.as_deref()),
+    };
+
+    cscore_file(&args.blast, &output_path, &config)?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
