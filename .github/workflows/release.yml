@@ -120,7 +120,12 @@ jobs:
               echo "ERROR: missing GPLv3 corresponding source tarball last-1655-source.tar.gz" >&2
               exit 1
             fi
+            if [[ ! -f "${RUNNER_TEMP}/last-dist/last-1655-source.tar.gz.sha256" ]]; then
+              echo "ERROR: missing GPLv3 corresponding source checksum last-1655-source.tar.gz.sha256" >&2
+              exit 1
+            fi
             cp "${RUNNER_TEMP}/last-dist/last-1655-source.tar.gz" dist/last-1655-source.tar.gz
+            cp "${RUNNER_TEMP}/last-dist/last-1655-source.tar.gz.sha256" dist/last-1655-source.tar.gz.sha256
           else
             # Keep a single copy of the arch-independent launcher tarball from the primary leg
             rm -f "dist/synten-${RELEASE_VERSION}.tgz"
@@ -162,8 +167,10 @@ jobs:
             sha256sum -c "$sha_file"
           done
 
-          # Verify GPLv3 §6(d) corresponding source archive is present
+          # Verify GPLv3 §6(d) corresponding source archive and sidecar checksum are present
           test -s last-1655-source.tar.gz
+          test -s last-1655-source.tar.gz.sha256
+          sha256sum -c last-1655-source.tar.gz.sha256
 
           # Verify all 4 target archives, 4 npm platform packages, and 1 npm launcher tarball
           for target in \
