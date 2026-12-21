@@ -2,28 +2,31 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 
 usage() {
   cat <<'EOF'
 Usage: scripts/bench/run-plant-benchmark.sh [OPTIONS]
 
-Run reproducible 50K x 50K plant proteome synteny benchmarks comparing:
+Run reproducible local-only 50K x 50K plant proteome (G. max x M. truncatula) end-to-end
+synteny parity & benchmark suite (NOT run in CI) comparing:
   1. Cargo release synten (cold live, warm reused-index live, saved-hit, stage breakdown,
      plain vs zstd, quota 1:1 / 2:1 / 2:2, and --full)
   2. Packed npm synten bundle (warm live + saved-hit with bundled sibling LAST, no system LAST on PATH)
   3. Pinned JCVI (tanghaibao/jcvi@90e3811) using the exact same pinned LAST v1655 binaries
 
-Required options:
-  --data-dir <DIR>       Directory from prepare-plant-proteomes.py (gmax.{bed,pep}, mtru.{bed,pep})
-  --work-dir <DIR>       Scratch workspace for benchmark runs (use a volume with >=10 GB free)
-  --synten-bin <PATH>    Path to release synten binary
-  --last-dir <DIR>       Pinned LAST v1655 install dir containing bin/lastdb and bin/lastal
-  --dist-dir <DIR>       Directory containing synten-<ver>.tgz and synten-<platform>-<ver>.tgz
-  --jcvi-python <PATH>   Python executable inside venv with pinned jcvi@90e3811 + ortools
+All paths default to cached subdirectories inside --work-dir and are auto-bootstrapped if absent.
 
-Optional:
+Options:
+  --work-dir <DIR>       Scratch & cache workspace (default: /data/tmp/synten-plant-benchmark)
+  --data-dir <DIR>       Directory with gmax.{bed,pep}, mtru.{bed,pep} (default: <work-dir>/data; auto-fetched)
+  --synten-bin <PATH>    Path to release synten binary (default: builds into <work-dir>/target)
+  --last-dir <DIR>       Pinned LAST v1655 install dir w/ bin/{lastdb,lastal} (default: builds into <work-dir>/last-1655)
+  --dist-dir <DIR>       Dir w/ synten-<ver>.tgz + platform .tgz (default: packages into <work-dir>/dist)
+  --jcvi-python <PATH>   Python executable w/ pinned jcvi@90e3811 + ortools (default: creates <work-dir>/venv-jcvi)
   --cpus <N>             Thread count for LAST / Rayon (default: 16)
   --out-json <PATH>      Output JSON summary path (default: <work-dir>/benchmark-results.json)
+  --no-assert-parity     Record parity JSON without exiting non-zero on parity mismatches
   -h, --help             Show this help message
 EOF
 }
@@ -46,14 +49,28 @@ host_platform_slug() {
   esac
 }
 
+host_target_triple() {
+  local os arch
+  os="$(uname -s)"
+  arch="$(uname -m)"
+  case "${os}:${arch}" in
+    Linux:x86_64|Linux:amd64) echo "x86_64-unknown-linux-gnu" ;;
+    Linux:aarch64|Linux:arm64) echo "aarch64-unknown-linux-gnu" ;;
+    Darwin:x86_64) echo "x86_64-apple-darwin" ;;
+    Darwin:arm64|Darwin:aarch64) echo "aarch64-apple-darwin" ;;
+    *) die "unsupported host target triple: ${os}/${arch}" ;;
+  esac
+}
+
 DATA_DIR=""
-WORK_DIR=""
+WORK_DIR="/data/tmp/synten-plant-benchmark"
 SYNTEN_BIN=""
 LAST_DIR=""
 DIST_DIR=""
 JCVI_PYTHON=""
 CPUS="16"
 OUT_JSON=""
+ASSERT_PARITY="1"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -97,6 +114,10 @@ while [[ $# -gt 0 ]]; do
       OUT_JSON="$2"
       shift 2
       ;;
+    --no-assert-parity)
+      ASSERT_PARITY="0"
+      shift
+      ;;
     -h|--help)
       usage
       exit 0
@@ -107,24 +128,83 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-[[ -n "$DATA_DIR" ]] || die "--data-dir is required"
-[[ -n "$WORK_DIR" ]] || die "--work-dir is required"
-[[ -n "$SYNTEN_BIN" ]] || die "--synten-bin is required"
-[[ -n "$LAST_DIR" ]] || die "--last-dir is required"
-[[ -n "$DIST_DIR" ]] || die "--dist-dir is required"
-[[ -n "$JCVI_PYTHON" ]] || die "--jcvi-python is required"
-
-DATA_DIR="$(cd "$DATA_DIR" && pwd)"
-SYNTEN_BIN="$(cd "$(dirname "$SYNTEN_BIN")" && pwd)/$(basename "$SYNTEN_BIN")"
-LAST_DIR="$(cd "$LAST_DIR" && pwd)"
-DIST_DIR="$(cd "$DIST_DIR" && pwd)"
-JCVI_PYTHON="$(cd "$(dirname "$JCVI_PYTHON")" && pwd)/$(basename "$JCVI_PYTHON")"
-
 mkdir -p "$WORK_DIR"
 WORK_DIR="$(cd "$WORK_DIR" && pwd)"
 if [[ -z "$OUT_JSON" ]]; then
   OUT_JSON="${WORK_DIR}/benchmark-results.json"
 fi
+
+# 1. Auto-prepare real G. max x M. truncatula proteomes if --data-dir omitted or empty
+if [[ -z "$DATA_DIR" ]]; then
+  DATA_DIR="${WORK_DIR}/data"
+fi
+if [[ ! -f "${DATA_DIR}/gmax.bed" || ! -f "${DATA_DIR}/gmax.pep" || ! -f "${DATA_DIR}/mtru.bed" || ! -f "${DATA_DIR}/mtru.pep" ]]; then
+  python3 "${SCRIPT_DIR}/prepare-plant-proteomes.py" --out-dir "$DATA_DIR"
+else
+  echo "==> Reusing cached G. max x M. truncatula proteomes in ${DATA_DIR}"
+fi
+DATA_DIR="$(cd "$DATA_DIR" && pwd)"
+
+# 2. Auto-build pinned LAST v1655 if --last-dir omitted
+if [[ -z "$LAST_DIR" ]]; then
+  LAST_DIR="${WORK_DIR}/last-1655"
+  if [[ ! -x "${LAST_DIR}/bin/lastdb" || ! -x "${LAST_DIR}/bin/lastal" ]]; then
+    echo "==> Building pinned LAST v1655 into ${LAST_DIR}"
+    "${REPO_ROOT}/scripts/build-last.sh" --out-dir "$LAST_DIR" --jobs "$CPUS"
+  else
+    echo "==> Reusing cached LAST v1655 in ${LAST_DIR}"
+  fi
+fi
+LAST_DIR="$(cd "$LAST_DIR" && pwd)"
+
+# 3. Auto-build release synten binary if --synten-bin omitted
+if [[ -z "$SYNTEN_BIN" ]]; then
+  echo "==> Building release synten binary (CARGO_TARGET_DIR=${WORK_DIR}/target)"
+  CARGO_TARGET_DIR="${WORK_DIR}/target" cargo build --release --manifest-path "${REPO_ROOT}/Cargo.toml"
+  SYNTEN_BIN="${WORK_DIR}/target/release/synten"
+fi
+SYNTEN_BIN="$(cd "$(dirname "$SYNTEN_BIN")" && pwd)/$(basename "$SYNTEN_BIN")"
+
+# 4. Auto-package local npm bundle if --dist-dir omitted
+HOST_SLUG="$(host_platform_slug)"
+if [[ -z "$DIST_DIR" ]]; then
+  DIST_DIR="${WORK_DIR}/dist"
+  mkdir -p "$DIST_DIR"
+  shopt -s nullglob
+  _pm=("${DIST_DIR}/synten-${HOST_SLUG}-"*.tgz)
+  _mm=("${DIST_DIR}/synten-"[0-9]*.tgz)
+  shopt -u nullglob
+  if [[ ${#_pm[@]} -eq 0 || ${#_mm[@]} -eq 0 ]]; then
+    echo "==> Packaging local standalone + npm tarballs into ${DIST_DIR}"
+    "${REPO_ROOT}/scripts/package-release.sh" \
+      --target "$(host_target_triple)" \
+      --synten-bin "$SYNTEN_BIN" \
+      --last-dir "$LAST_DIR" \
+      --out-dir "$DIST_DIR"
+  else
+    echo "==> Reusing cached npm tarballs in ${DIST_DIR}"
+  fi
+fi
+DIST_DIR="$(cd "$DIST_DIR" && pwd)"
+
+# 5. Auto-provision pinned jcvi@90e3811 + ortools venv if --jcvi-python omitted
+if [[ -z "$JCVI_PYTHON" ]]; then
+  VENV_DIR="${WORK_DIR}/venv-jcvi"
+  if [[ ! -x "${VENV_DIR}/bin/python" ]]; then
+    echo "==> Creating pinned jcvi@90e3811 venv in ${VENV_DIR}"
+    uv venv --python 3.12 "$VENV_DIR"
+    uv pip install --python "${VENV_DIR}/bin/python" --offline \
+      "jcvi @ git+https://github.com/tanghaibao/jcvi.git@90e3811f7c04293689b52be61be31d379806031e" \
+      ortools >/dev/null 2>&1 || \
+      uv pip install --python "${VENV_DIR}/bin/python" \
+        "jcvi @ git+https://github.com/tanghaibao/jcvi.git@90e3811f7c04293689b52be61be31d379806031e" \
+        ortools
+  else
+    echo "==> Reusing cached jcvi@90e3811 venv in ${VENV_DIR}"
+  fi
+  JCVI_PYTHON="${VENV_DIR}/bin/python"
+fi
+JCVI_PYTHON="$(cd "$(dirname "$JCVI_PYTHON")" && pwd)/$(basename "$JCVI_PYTHON")"
 
 for req in \
   "${DATA_DIR}/gmax.bed" "${DATA_DIR}/gmax.pep" \
@@ -139,7 +219,6 @@ command -v node >/dev/null 2>&1 || die "node is required"
 command -v npm >/dev/null 2>&1 || die "npm is required"
 command -v python3 >/dev/null 2>&1 || die "python3 is required"
 
-HOST_SLUG="$(host_platform_slug)"
 shopt -s nullglob
 PLATFORM_MATCHES=("${DIST_DIR}/synten-${HOST_SLUG}-"*.tgz)
 MAIN_MATCHES=("${DIST_DIR}/synten-"[0-9]*.tgz)
@@ -170,7 +249,7 @@ NPM_SYNTEN_BIN="${NPM_PREFIX}/node_modules/.bin/synten"
 echo "==> Running full 50K x 50K plant benchmark suite (cpus=${CPUS})"
 python3 - \
   "$SCRIPT_DIR" "$DATA_DIR" "$WORK_DIR" "$SYNTEN_BIN" "$LAST_DIR" "$NPM_SYNTEN_BIN" \
-  "$JCVI_PYTHON" "$CPUS" "$OUT_JSON" <<'PYEOF'
+  "$JCVI_PYTHON" "$CPUS" "$OUT_JSON" "$ASSERT_PARITY" <<'PYEOF'
 from __future__ import annotations
 
 import json
@@ -195,7 +274,9 @@ from typing import Any
     jcvi_python_s,
     cpus_s,
     out_json_s,
-) = sys.argv[1:10]
+    assert_parity_s,
+) = sys.argv[1:11]
+ASSERT_PARITY = assert_parity_s == "1"
 
 if script_dir_s not in sys.path:
     sys.path.insert(0, script_dir_s)
@@ -1150,7 +1231,7 @@ run_timed(
         str(SYNTEN_BIN),
         "mcscan",
         "gmax.bed",
-        "gmax.mtru.1x1.lifted.anchors",
+        str(jcvi_full_dir / "gmax.mtru.1x1.lifted.anchors"),
         "--iter",
         "1",
         "-o",
@@ -1166,7 +1247,7 @@ run_timed(
         "cscore",
         "gmax.mtru.last",
         "--cutoff",
-        "0.99",
+        "0.9999",
         "-o",
         "gmax.mtru.rbh",
     ],
@@ -1197,13 +1278,24 @@ post_quota_parity: dict[str, Any] = {
     },
 }
 if (jcvi_full_dir / "mtru.gmax.1x1.blocks").is_file():
+    swapped_1x1 = post_quota_dir / "mtru.gmax.1x1.lifted.anchors"
+    with (
+        (jcvi_full_dir / "gmax.mtru.1x1.lifted.anchors").open("r", encoding="utf-8") as src_fh,
+        swapped_1x1.open("w", encoding="utf-8") as dst_fh,
+    ):
+        for line in src_fh:
+            if line.startswith("#") or not line.strip():
+                dst_fh.write(line)
+            else:
+                parts = line.rstrip("\n").split("\t")
+                dst_fh.write(f"{parts[1]}\t{parts[0]}\t{parts[2]}\n")
     run_timed(
         "post_quota_synten_mcscan_ba",
         [
             str(SYNTEN_BIN),
             "mcscan",
             "mtru.bed",
-            "gmax.mtru.1x1.lifted.anchors",
+            "mtru.gmax.1x1.lifted.anchors",
             "--iter",
             "1",
             "-o",
@@ -1225,4 +1317,46 @@ results["parity"]["post_quota_from_jcvi_1x1"] = post_quota_parity
 OUT_JSON.parent.mkdir(parents=True, exist_ok=True)
 OUT_JSON.write_text(json.dumps(results, indent=2) + "\n", encoding="utf-8")
 print(f"==> Wrote benchmark results: {OUT_JSON}", flush=True)
+
+if ASSERT_PARITY:
+    failures: list[str] = []
+    if not results["parity"]["raw_last"]["data_lines_exact"]:
+        failures.append("raw .last data rows differ")
+    if not results["parity"]["filtered"]["semantic_exact"]:
+        failures.append(f".last.filtered real_diffs={results['parity']['filtered']['real_diffs']}")
+    for k in (
+        "anchors_compat_vs_jcvi",
+        "anchors_canon_vs_jcvi",
+        "lifted_compat_vs_jcvi",
+        "lifted_canon_vs_jcvi",
+    ):
+        if not results["parity"][k]["exact_bytes"]:
+            failures.append(f"{k} not byte-exact")
+    for k in ("cargo_vs_npm_warm", "cargo_vs_npm_saved"):
+        if not (
+            results["parity"][k]["anchors_exact_bytes"]
+            and results["parity"][k]["lifted_exact_bytes"]
+        ):
+            failures.append(f"{k} Cargo != npm")
+    for label, qa_res in results["quota_analysis"].items():
+        if not qa_res["objective_equal"]:
+            failures.append(f"quota {label} objective mismatch")
+        if qa_res["synten"]["constraint_violations"] != 0:
+            failures.append(
+                f"quota {label} synten has {qa_res['synten']['constraint_violations']} violations"
+            )
+    pq = results["parity"]["post_quota_from_jcvi_1x1"]
+    if pq["lifted_1x1_anchors"]["pair_jaccard"] != 1.0:
+        failures.append(
+            f"post-quota 1x1.lifted.anchors pair_jaccard={pq['lifted_1x1_anchors']['pair_jaccard']}"
+        )
+    if not pq["blocks_1x1_ab"]["exact_bytes"]:
+        failures.append("post-quota gmax.mtru.1x1.blocks not byte-exact")
+    if not pq["rbh"]["exact_bytes"]:
+        failures.append("post-quota gmax.mtru.rbh not byte-exact")
+    if "blocks_1x1_ba" in pq and not pq["blocks_1x1_ba"]["exact_bytes"]:
+        failures.append("post-quota mtru.gmax.1x1.blocks not byte-exact")
+    if failures:
+        raise AssertionError("PLANT PARITY FAILURES:\n  - " + "\n  - ".join(failures))
+    print("==> ALL G. MAX x M. TRUNCATULA E2E PARITY CHECKS PASSED!", flush=True)
 PYEOF
