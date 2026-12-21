@@ -1364,8 +1364,8 @@ fn run_screen(global: &GlobalOpts, args: &ScreenArgs) -> Result<(), CliError> {
         None => None,
     };
 
-    global.ensure_out_dir()?;
     let beds = resolve_and_load_beds(global, &args.beds, &[&args.anchors, &args.output])?;
+    global.ensure_out_dir()?;
     let output_path = resolve_explicit_output(global.out_dir.as_deref(), &args.output);
 
     let config = ScreenConfig {
@@ -1377,7 +1377,6 @@ fn run_screen(global: &GlobalOpts, args: &ScreenArgs) -> Result<(), CliError> {
         intrabound: args.intrabound,
         is_self: beds.is_self,
         emit_simple: args.simple,
-        jcvi_compat: global.jcvi_compat,
     };
 
     screen_to_file(
@@ -1391,8 +1390,8 @@ fn run_screen(global: &GlobalOpts, args: &ScreenArgs) -> Result<(), CliError> {
 }
 
 fn run_simple(global: &GlobalOpts, args: &SimpleArgs) -> Result<(), CliError> {
-    global.ensure_out_dir()?;
     let beds = resolve_and_load_beds(global, &args.beds, &[&args.anchors])?;
+    global.ensure_out_dir()?;
 
     let output_path = match &args.output {
         Some(path) => resolve_explicit_output(global.out_dir.as_deref(), path),
@@ -1415,14 +1414,13 @@ fn run_simple(global: &GlobalOpts, args: &SimpleArgs) -> Result<(), CliError> {
 }
 
 fn run_depth(global: &GlobalOpts, args: &DepthArgs) -> Result<(), CliError> {
-    global.ensure_out_dir()?;
-
     let beds = resolve_and_load_beds(global, &args.beds, &[&args.anchors])?;
     let blocks = read_anchors(&args.anchors)?;
 
     let result = compute_depth(&blocks, &beds.qbed, beds.sbed(), beds.is_self)?;
 
     if let Some(depthfile) = &args.depthfile {
+        global.ensure_out_dir()?;
         let out_path = resolve_explicit_output(global.out_dir.as_deref(), depthfile);
         write_depth_file(&out_path, &beds.qbed, &result.query)?;
     }
@@ -1495,9 +1493,9 @@ fn run_mcscan(global: &GlobalOpts, args: &McscanArgs) -> Result<(), CliError> {
         nm: args.nm,
     };
     config.validate()?;
-    global.ensure_out_dir()?;
 
     let bed = BedIndex::from_path(&args.bed, global.bed_options())?;
+    global.ensure_out_dir()?;
     let output_path = match &args.output {
         Some(path) => resolve_explicit_output(global.out_dir.as_deref(), path),
         None => default_blocks_path(&args.anchors, global.out_dir.as_deref()),

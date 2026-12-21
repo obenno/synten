@@ -1039,3 +1039,71 @@ fn write_depth_file_rejects_mismatched_bed_and_depth_lengths() {
         "mismatched write_depth_file must not create output file"
     );
 }
+
+#[test]
+fn cli_report_and_mcscan_defer_out_dir_creation_until_after_validation_and_only_when_writing() {
+    let dir = TempDir::new().expect("tempdir");
+    copy_fixture_files(
+        "cross_small",
+        &["A.bed", "B.bed", "A.B.anchors"],
+        dir.path(),
+    );
+
+    // 1) depth without --depthfile writes nothing to disk and must not create --out-dir
+    let depth_out_dir = dir.path().join("unused-depth-out");
+    let out = synten_cmd(dir.path())
+        .args(["--out-dir"])
+        .arg(&depth_out_dir)
+        .args(["depth", "A.B.anchors"])
+        .output()
+        .expect("run depth stdout-only");
+    assert!(
+        out.status.success(),
+        "depth failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        !depth_out_dir.exists(),
+        "stdout-only depth must not create --out-dir"
+    );
+
+    // 2) simple / screen / mcscan with invalid or missing BED inputs must not create --out-dir
+    let simple_out_dir = dir.path().join("failed-simple-out");
+    let out = synten_cmd(dir.path())
+        .args(["--out-dir"])
+        .arg(&simple_out_dir)
+        .args(["simple", "no_inferable_beds.anchors"])
+        .output()
+        .expect("run simple invalid beds");
+    assert_eq!(out.status.code(), Some(2));
+    assert!(
+        !simple_out_dir.exists(),
+        "simple must not create --out-dir when BED resolution fails"
+    );
+
+    let screen_out_dir = dir.path().join("failed-screen-out");
+    let out = synten_cmd(dir.path())
+        .args(["--out-dir"])
+        .arg(&screen_out_dir)
+        .args(["screen", "no_inferable_beds.anchors", "out.anchors"])
+        .output()
+        .expect("run screen invalid beds");
+    assert_eq!(out.status.code(), Some(2));
+    assert!(
+        !screen_out_dir.exists(),
+        "screen must not create --out-dir when BED resolution fails"
+    );
+
+    let mcscan_out_dir = dir.path().join("failed-mcscan-out");
+    let out = synten_cmd(dir.path())
+        .args(["--out-dir"])
+        .arg(&mcscan_out_dir)
+        .args(["mcscan", "missing.bed", "A.B.anchors"])
+        .output()
+        .expect("run mcscan missing bed");
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        !mcscan_out_dir.exists(),
+        "mcscan must not create --out-dir when BED loading fails"
+    );
+}

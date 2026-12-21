@@ -330,8 +330,6 @@ pub struct ScreenConfig {
     pub is_self: bool,
     /// Also emit `<out_no_ext>.simple` with `--noheader` semantics.
     pub emit_simple: bool,
-    /// Propagated to optional companion `.simple` emission.
-    pub jcvi_compat: bool,
 }
 
 impl Default for ScreenConfig {
@@ -345,7 +343,6 @@ impl Default for ScreenConfig {
             intrabound: DEFAULT_INTRABOUND,
             is_self: false,
             emit_simple: false,
-            jcvi_compat: false,
         }
     }
 }
@@ -496,7 +493,7 @@ pub fn screen_to_file(
             &simple_rows,
             &SimpleConfig {
                 noheader: true,
-                jcvi_compat: config.jcvi_compat,
+                jcvi_compat: false,
             },
         )?;
     }
