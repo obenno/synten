@@ -1,0 +1,208 @@
+# Pinned oracle golden fixture manifest for `synten` (M0–M3 offline parity).
+# All golden outputs were generated directly from pinned upstream JCVI
+# (`tanghaibao/jcvi@90e3811f7c04293689b52be61be31d379806031e`) in an ephemeral
+# offline Python 3.12 environment with zero LAST binaries installed.
+
+[oracles.jcvi]
+repo = "https://github.com/tanghaibao/jcvi.git"
+commit = "90e3811f7c04293689b52be61be31d379806031e"
+version = "1.6.10.dev2+g90e3811f7"
+python = "3.12.13"
+packages = [
+    "natsort==8.4.0",
+    "numpy==2.5.5",
+    "ortools==9.15.6755",
+    "scipy==1.18.1",
+]
+
+[oracles.last]
+repo = "https://gitlab.com/mcfrith/last.git"
+commit = "74853097e479949c45736906b87b1ec9b1bd14a2"
+version = "1655"
+note = "Not invoked for offline saved-hit fixtures; pinned here for M2 live-alignment provenance."
+
+[verified_jcvi_micro_details]
+cblast_str_format = "jcvi.formats.cblast.BlastLine stores pctid/score as C float32 and formats pctid as %.2f, evalue as %.2g, score as %.3g (e.g., 1234.9 -> 1.23e+03). Saved-hit fixture scores are kept <= 999 so exact integer formatting matches verbatim."
+scan_grouper_order = "synteny.scan sorts points by (qi, si, score) and calls Grouper.join(points[i], points[j]); Grouper.__iter__ yields disjoint components in dict first-insertion order of _mapping, and each emitted cluster is sorted by (qi, si, score)."
+liftover_candidate_order = "synteny.process_blast_for_liftover deduplicates per (qi, si) via np.unique(..., return_index=True) then slices h[np.sort(first)], preserving raw input file order of the first HSP per (qi, si) within lexicographically sorted (qseqid, sseqid) pairs."
+self_fold_and_tandem_zero = "blastfilter.iter_blasts checks raw query == subject before gene_name() normalization and on qi > si swaps only query/subject (cols 7-10 unchanged). When tandem_Nmax == 0, filter_tandem is skipped (so distinct raw isoforms normalizing to the same gene are not dropped by blastfilter)."
+liftover_score_sync = "AnchorFile.filter_blocks keeps existing score verbatim if score == av or score == av + 'L', and overwrites score = av (without 'L') when mismatching; anchors missing from raw hits are removed and empty blocks are dropped."
+simple_header_quirk = "synteny.simple emits header StartGeneA\\tEndGeneA\\tStartGeneB\\tEndGeneB\\tOrientation\\tScore while data columns are Score\\tOrientation (emulated only under --jcvi-compat per ADR-0002)."
+
+[[fixture]]
+name = "cross_small"
+path = "cross_small"
+description = "Cross-species (A vs B) end-to-end fixture covering BED natural sorting (Chr1, Chr2, Chr10), ID normalization (.1 and |iso), A-side and B-side tandem collapse with Representative election, forward (+) and inverted (-) blocks, overlapping block pruned by 1:1 quota, liftover rescue of tandem and sub-C-score hits, bidirectional 1-track projection, strict RBH recruitment, and zstd/gzip compressed .last inputs."
+inputs = ["A.bed", "B.bed", "A.B.last", "A.B.last.zst", "A.B.last.gz"]
+outputs = [
+    "A.B.last.filtered",
+    "A.B.anchors",
+    "A.B.lifted.anchors",
+    "A.B.simple",
+    "A.B.1x1",
+    "A.B.1x1.anchors",
+    "A.B.1x1.lifted.anchors",
+    "A.B.1x1.blocks",
+    "B.A.1x1.blocks",
+    "A.B.rbh",
+    "A.B.ortholog",
+    "B.A.ortholog",
+]
+commands = [
+    "python -m jcvi.compara.blastfilter A.B.last --qbed=A.bed --sbed=B.bed",
+    "python -m jcvi.compara.synteny scan A.B.last.filtered A.B.anchors --qbed=A.bed --sbed=B.bed --dist=20 --min_size=4 --liftover=A.B.last",
+    "python -m jcvi.compara.synteny simple A.B.anchors",
+    "python -m jcvi.compara.quota A.B.anchors --quota=1:1 --screen",
+    "python -m jcvi.compara.synteny liftover A.B.last A.B.1x1.anchors --qbed=A.bed --sbed=B.bed --dist=20",
+    "python -m jcvi.compara.synteny mcscan A.bed A.B.1x1.lifted.anchors --iter=1 -o A.B.1x1.blocks",
+    "python -m jcvi.compara.synteny mcscan B.bed A.B.1x1.lifted.anchors --iter=1 -o B.A.1x1.blocks",
+    "python -m jcvi.formats.blast cscore A.B.last -o A.B.rbh",
+    "python -c 'from jcvi.compara.catalog import make_ortholog; make_ortholog(\"A.B.1x1.blocks\", \"A.B.rbh\", \"A.B.ortholog\"); make_ortholog(\"B.A.1x1.blocks\", \"A.B.rbh\", \"B.A.ortholog\")'",
+    "zstd -q -f -k A.B.last -o A.B.last.zst",
+    "gzip -n -f -k A.B.last",
+]
+
+[[fixture]]
+name = "self_small"
+path = "self_small"
+description = "Self-comparison (S vs S) fixture exercising raw query==subject drop, P98L0.inverse pre-filter (pctid>=98 && evalue<=0.01), upper-triangle folding (qi<=si), merged query/subject tandem clusters, same-chr si-qi<40 drop, intrabound=300 gating, far intra-chr and inter-chr paralogous blocks, liftover rescue, and .simple output."
+inputs = ["S.bed", "S.S.last", "S.S.last.zst", "S.S.last.gz"]
+outputs = [
+    "S.S.last.P98L0.inverse",
+    "S.S.last.P98L0.inverse.filtered",
+    "S.S.anchors",
+    "S.S.lifted.anchors",
+    "S.S.simple",
+]
+commands = [
+    "python -m jcvi.formats.blast filter S.S.last --hitlen=0 --pctid=98 --inverse --noself",
+    "python -m jcvi.compara.blastfilter S.S.last.P98L0.inverse --qbed=S.bed --sbed=S.bed",
+    "python -m jcvi.compara.synteny scan S.S.last.P98L0.inverse.filtered S.S.anchors --qbed=S.bed --sbed=S.bed --dist=20 --min_size=4 --liftover=S.S.last.P98L0.inverse",
+    "python -m jcvi.compara.synteny simple S.S.anchors",
+    "zstd -q -f -k S.S.last -o S.S.last.zst",
+    "gzip -n -f -k S.S.last",
+]
+
+[[fixture]]
+name = "edge_boundary_cscore"
+path = "edge_cases/boundary_cscore"
+description = "Strict inequality cscore > 0.7: 350/500 == 0.7 dropped, 351/500 == 0.702 retained."
+inputs = ["A.bed", "B.bed", "A.B.last"]
+outputs = ["A.B.last.filtered"]
+commands = [
+    "python -m jcvi.compara.blastfilter A.B.last --qbed=A.bed --sbed=B.bed --tandem_Nmax=0",
+]
+
+[[fixture]]
+name = "edge_boundary_tandem_evalue"
+path = "edge_cases/boundary_tandem_evalue"
+description = "Strict evalue < 1e-10 tandem threshold (1e-10 ungrouped vs 9.9e-11 grouped), multi-hop tandem chain at exact spacing 10 (At00-At10-At20 -> longest Representative At10) vs gap 11 (At31 separate), and equal-span alphabetical Representative tie-break (AsA over AsB)."
+inputs = ["A.bed", "B.bed", "A.B.last"]
+outputs = ["A.B.last.filtered"]
+commands = [
+    "python -m jcvi.compara.blastfilter A.B.last --qbed=A.bed --sbed=B.bed",
+]
+
+[[fixture]]
+name = "edge_boundary_self_prefilter"
+path = "edge_cases/boundary_self_prefilter"
+description = "Self pre-filter boundaries: raw query==subject dropped before normalization; distinct raw isoforms (Sg01.1 vs Sg01.2) pass pre-filter; pctid==98.0 && evalue==0.01 dropped; pctid==97.99 && evalue==0.01 kept; pctid==98.0 && evalue==0.011 kept."
+inputs = ["S.bed", "S.S.last"]
+outputs = ["S.S.last.P98L0.inverse", "S.S.last.P98L0.inverse.filtered"]
+commands = [
+    "python -m jcvi.formats.blast filter S.S.last --hitlen=0 --pctid=98 --inverse --noself",
+    "python -m jcvi.compara.blastfilter S.S.last.P98L0.inverse --qbed=S.bed --sbed=S.bed --tandem_Nmax=0",
+]
+
+[[fixture]]
+name = "edge_boundary_self_scan"
+path = "edge_cases/boundary_self_scan"
+description = "Self scan boundaries: intrabound == 300 joins block while 299 does not (S.S.anchors); with --intrabound=0, same-chr si - qi == 40 is kept while 39 is dropped (S.S.anchors.diag40)."
+inputs = ["S.bed", "S.S.last.filtered"]
+outputs = ["S.S.anchors", "S.S.anchors.diag40"]
+commands = [
+    "python -m jcvi.compara.synteny scan S.S.last.filtered S.S.anchors --qbed=S.bed --sbed=S.bed --dist=20 --min_size=4 --intrabound=300",
+    "python -m jcvi.compara.synteny scan S.S.last.filtered S.S.anchors.diag40 --qbed=S.bed --sbed=S.bed --dist=20 --min_size=4 --intrabound=0",
+]
+
+[[fixture]]
+name = "edge_boundary_liftover_dist"
+path = "edge_cases/boundary_liftover_dist"
+description = "Strict Manhattan L1 distance 0 < d_L1 < dist (dist=10): d_L1 == 9 rescued (310L), d_L1 == 10 excluded, d_L1 == 0 not duplicated."
+inputs = ["A.bed", "B.bed", "A.B.last", "A.B.anchors"]
+outputs = ["A.B.lifted.anchors"]
+commands = [
+    "python -m jcvi.compara.synteny liftover A.B.last A.B.anchors --qbed=A.bed --sbed=B.bed --dist=10",
+]
+
+[[fixture]]
+name = "edge_equidistant_anchors"
+path = "edge_cases/equidistant_anchors"
+description = "Liftover candidate (10,10) equidistant (d_L1=4) from Block 0 anchor (8,8) and Block 1 anchor (12,12); assigned to Block 0 matching deterministic (block_index, anchor_index) tie-breaking."
+inputs = ["A.bed", "B.bed", "A.B.last", "A.B.anchors"]
+outputs = ["A.B.lifted.anchors"]
+commands = [
+    "python -m jcvi.compara.synteny liftover A.B.last A.B.anchors --qbed=A.bed --sbed=B.bed --dist=10",
+]
+
+[[fixture]]
+name = "edge_zero_anchors"
+path = "edge_cases/zero_anchors"
+description = "Only 3 collinear filtered hits (< min_size=4): synteny.scan writes empty 0-byte A.B.anchors (and JCVI summary raises ValueError unless --ignore_zero_anchor; synten canonical mode warns and exits 0)."
+inputs = ["A.bed", "B.bed", "A.B.last"]
+outputs = ["A.B.last.filtered", "A.B.anchors"]
+commands = [
+    "python -m jcvi.compara.blastfilter A.B.last --qbed=A.bed --sbed=B.bed",
+    "python -m jcvi.compara.synteny scan A.B.last.filtered A.B.anchors --qbed=A.bed --sbed=B.bed --dist=20 --min_size=4 # exits 1 after writing empty A.B.anchors",
+]
+
+[[fixture]]
+name = "edge_repeated_hsps"
+path = "edge_cases/repeated_hsps"
+description = "Multiple HSPs per (query, subject) including lower-score-first and tied-score rows: blastfilter keeps highest-score HSP stably (first on tie), while liftover syncs existing anchors and rescues candidates using the FIRST raw HSP in file order."
+inputs = ["A.bed", "B.bed", "A.B.last"]
+outputs = ["A.B.last.filtered", "A.B.anchors", "A.B.lifted.anchors"]
+commands = [
+    "python -m jcvi.compara.blastfilter A.B.last --qbed=A.bed --sbed=B.bed --tandem_Nmax=0",
+    "python -m jcvi.compara.synteny scan A.B.last.filtered A.B.anchors --qbed=A.bed --sbed=B.bed --dist=20 --min_size=4 --liftover=A.B.last",
+]
+
+[[fixture]]
+name = "edge_score_sync_empty_blocks"
+path = "edge_cases/score_sync_empty_blocks"
+description = "Liftover anchor score synchronization and empty-block pruning: matching L score preserved (430L), mismatching scores updated (999->420, 888L->435), missing anchors dropped, and all-missing second block removed."
+inputs = ["A.bed", "B.bed", "A.B.last", "A.B.anchors"]
+outputs = ["A.B.lifted.anchors"]
+commands = [
+    "python -m jcvi.compara.synteny liftover A.B.last A.B.anchors --qbed=A.bed --sbed=B.bed --dist=10",
+]
+
+[[fixture]]
+name = "edge_id_normalization"
+path = "edge_cases/id_normalization"
+description = "Default ID normalization: truncate at first |, preserve ev* prefix (ev123.1|desc -> ev123.1), strip 1-char suffix after last dot (geneA.1 -> geneA, geneC.1|desc -> geneC), preserve multi-char suffix (geneB.10|tag -> geneB.10)."
+inputs = ["A.bed", "B.bed", "A.B.last"]
+outputs = ["A.B.last.filtered"]
+commands = [
+    "python -m jcvi.compara.blastfilter A.B.last --qbed=A.bed --sbed=B.bed --tandem_Nmax=0",
+]
+
+[[fixture]]
+name = "edge_no_strip_names"
+path = "edge_cases/no_strip_names"
+description = "--no_strip_names preserves .1 isoform suffixes and |iso tags verbatim."
+inputs = ["A.bed", "B.bed", "A.B.last"]
+outputs = ["A.B.last.filtered"]
+commands = [
+    "python -m jcvi.compara.blastfilter A.B.last --qbed=A.bed --sbed=B.bed --tandem_Nmax=0 --no_strip_names",
+]
+
+[[fixture]]
+name = "edge_exclude_pairs"
+path = "edge_cases/exclude_pairs"
+description = "--exclude drops anchor pairs in both directions before Pass 1 C-score best_score calculation, elevating secondary hit (Aq1, Bsec) above cscore > 0.7."
+inputs = ["A.bed", "B.bed", "A.B.last", "prev.anchors"]
+outputs = ["A.B.last.filtered"]
+commands = [
+    "python -m jcvi.compara.blastfilter A.B.last --qbed=A.bed --sbed=B.bed --tandem_Nmax=0 --exclude=prev.anchors",
+]
