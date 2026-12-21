@@ -21,6 +21,9 @@ use crate::io::{
     strip_compression_ext,
 };
 use crate::liftover::{DEFAULT_DIST as LIFTOVER_DEFAULT_DIST, LiftoverConfig, liftover_to_file};
+use crate::quota::{
+    DEFAULT_NM as QUOTA_DEFAULT_NM, QuotaConfig, QuotaError, QuotaRatio, quota_anchors_file,
+};
 use crate::report::{
     ReportError, ScreenConfig, SimpleConfig, compute_depth, default_simple_path,
     format_depth_report, format_summary_report, parse_ids_file, screen_to_file, simple_to_file,
@@ -66,6 +69,17 @@ impl From<AlignError> for CliError {
     fn from(err: AlignError) -> Self {
         match err {
             AlignError::InvalidCpus(_) => Self::Usage(err.to_string()),
+            other => Self::Runtime(other.to_string()),
+        }
+    }
+}
+
+impl From<QuotaError> for CliError {
+    fn from(err: QuotaError) -> Self {
+        match err {
+            QuotaError::InvalidQuotaRatio { .. } | QuotaError::AsymmetricSelfQuota { .. } => {
+                Self::Usage(err.to_string())
+            }
             other => Self::Runtime(other.to_string()),
         }
     }
@@ -154,6 +168,9 @@ enum Command {
 
     /// Flat alias for `synteny liftover`: rescue nearby raw hits and synchronize anchor scores.
     Liftover(LiftoverArgs),
+
+    /// Screen synteny blocks under a `QUOTA-ALIGN` depth ratio (`--quota=qa:qb`).
+    Quota(QuotaArgs),
 
     /// Flat alias for `synteny screen`: filter synteny anchor blocks and optionally emit `.simple`.
     Screen(ScreenArgs),
@@ -318,6 +335,10 @@ struct OrthologArgs {
     /// Regenerate `<A>.<B>.last` via live LAST even when a saved alignment already exists.
     #[arg(long = "force-align", alias = "force_align")]
     force_align: bool,
+
+    /// Optional `QUOTA-ALIGN` ratio (`qa:qb`) applied post-liftover with `--screen` enabled.
+    #[arg(long, value_name = "QA:QB")]
+    quota: Option<String>,
 }
 
 #[derive(Debug, Args)]
@@ -463,6 +484,7 @@ fn dispatch(cli: Cli) -> Result<(), CliError> {
         },
         Command::Scan(args) => run_scan(&cli.global, &args),
         Command::Liftover(args) => run_liftover(&cli.global, &args),
+        Command::Quota(args) => run_quota(&cli.global, &args),
         Command::Screen(args) => run_screen(&cli.global, &args),
         Command::Simple(args) => run_simple(&cli.global, &args),
         Command::Depth(args) => run_depth(&cli.global, &args),
@@ -568,6 +590,20 @@ fn run_ortholog(global: &GlobalOpts, args: &OrthologArgs) -> Result<(), CliError
     let cpus = resolve_cpus(args.cpus)?;
     validate_cscore(args.filter.cscore)?;
     validate_self_remove(args.raw.self_remove)?;
+    let quota_ratio = match &args.quota {
+        Some(raw) => {
+            let ratio = QuotaRatio::parse(raw)?;
+            if (global.is_self || args.a == args.b) && ratio.qa != ratio.qb {
+                return Err(QuotaError::AsymmetricSelfQuota {
+                    qa: ratio.qa,
+                    qb: ratio.qb,
+                }
+                .into());
+            }
+            Some(ratio)
+        }
+        None => None,
+    };
 
     let a_name = args.a.file_name().ok_or_else(|| {
         CliError::Usage(format!(
@@ -627,6 +663,11 @@ fn run_ortholog(global: &GlobalOpts, args: &OrthologArgs) -> Result<(), CliError
 
     let is_self =
         global.is_self || args.a == args.b || is_self_comparison(&qbed_path, &sbed_path, false);
+    if let Some(ratio) = quota_ratio {
+        let mut qcfg = QuotaConfig::new(ratio);
+        qcfg.is_self = is_self;
+        qcfg.validate()?;
+    }
     let beds = load_beds(&qbed_path, &sbed_path, is_self, global.bed_options())?;
 
     let filtered_base = resolve_explicit_output(
@@ -691,6 +732,22 @@ fn run_ortholog(global: &GlobalOpts, args: &OrthologArgs) -> Result<(), CliError
         beds.sbed(),
         &liftover_config,
     )?;
+
+    if let Some(ratio) = quota_ratio {
+        let quota_config = QuotaConfig {
+            ratio,
+            nm: QUOTA_DEFAULT_NM,
+            is_self: beds.is_self,
+            screen: true,
+        };
+        quota_anchors_file(
+            &lifted_path,
+            &beds.qbed,
+            beds.sbed(),
+            &quota_config,
+            global.out_dir.as_deref(),
+        )?;
+    }
 
     Ok(())
 }
@@ -929,6 +986,59 @@ fn run_liftover(global: &GlobalOpts, args: &LiftoverArgs) -> Result<(), CliError
         &beds.qbed,
         beds.sbed(),
         &config,
+    )?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Quota subcommand (`quota`) — M3.1 (#9)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Args)]
+struct QuotaArgs {
+    /// Input `.anchors` file (plain, `.zst`, or `.gz`).
+    anchors: PathBuf,
+
+    #[command(flatten)]
+    beds: BedArgs,
+
+    /// Required `QUOTA-ALIGN` subgenome multiplicity ratio (`qa:qb`, e.g. `1:1`, `1:2`, `2:1`).
+    #[arg(long, required = true, value_name = "QA:QB")]
+    quota: String,
+
+    /// Rank shrinkage subtracted from each block's upper bound before 1D overlap detection.
+    #[arg(long = "Nm", alias = "nm", default_value_t = QUOTA_DEFAULT_NM)]
+    nm: u32,
+
+    /// Also write screened blocks to `<prefix>.<qa>x<qb>.anchors`.
+    #[arg(long)]
+    screen: bool,
+}
+
+fn run_quota(global: &GlobalOpts, args: &QuotaArgs) -> Result<(), CliError> {
+    let ratio = QuotaRatio::parse(&args.quota)?;
+    if global.is_self && ratio.qa != ratio.qb {
+        return Err(QuotaError::AsymmetricSelfQuota {
+            qa: ratio.qa,
+            qb: ratio.qb,
+        }
+        .into());
+    }
+    let beds = resolve_and_load_beds(global, &args.beds, &[&args.anchors])?;
+    let config = QuotaConfig {
+        ratio,
+        nm: args.nm,
+        is_self: beds.is_self,
+        screen: args.screen,
+    };
+    config.validate()?;
+    global.ensure_out_dir()?;
+    quota_anchors_file(
+        &args.anchors,
+        &beds.qbed,
+        beds.sbed(),
+        &config,
+        global.out_dir.as_deref(),
     )?;
     Ok(())
 }
@@ -1191,7 +1301,6 @@ fn run_summary(args: &SummaryArgs) -> Result<(), CliError> {
     print!("{}", format_summary_report(&report));
     Ok(())
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
