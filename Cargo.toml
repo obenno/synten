@@ -13,6 +13,7 @@ exclude = [
     "docs/benchmarks/**",
     "docs/dev-log/**",
     ".github/**",
+    "tests/fixtures/arabidopsis_shinysyn/**",
 ]
 keywords = ["bioinformatics", "genomics", "synteny", "comparative-genomics", "mcscan"]
 categories = ["science::bioinformatics", "command-line-utilities"]
