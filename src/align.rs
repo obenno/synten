@@ -2,7 +2,7 @@
 
 use std::borrow::Cow;
 use std::env;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fmt::Write as _;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
@@ -26,6 +26,7 @@ const ETXTBSY_RETRY_DELAY: Duration = Duration::from_millis(10);
 const OOM_EXIT_CODE: i32 = 137;
 const SIGKILL_SIGNAL: i32 = 9;
 const CACHE_KEY_DOMAIN: &str = "synten-last-index-v1";
+const ENV_LAST_DIR: &str = "SYNTEN_LAST_DIR";
 
 static STAGING_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -202,7 +203,7 @@ pub enum AlignError {
     MissingFasta { role: &'static str, path: PathBuf },
 
     #[error(
-        "upstream LAST binary '{name}' not found ({searched}); install upstream LAST (lastdb/lastal) or pass --last-dir <DIR>"
+        "upstream LAST binary '{name}' not found ({searched}); install upstream LAST (lastdb/lastal), set SYNTEN_LAST_DIR, or pass --last-dir <DIR>"
     )]
     BinaryNotFound {
         name: &'static str,
@@ -481,22 +482,59 @@ fn is_executable_candidate(path: &Path) -> bool {
     check_executable_file("", path).is_ok()
 }
 
-fn find_binary(name: &'static str, last_dir: Option<&Path>) -> Result<PathBuf, AlignError> {
+fn find_binary_in_explicit_dir(
+    name: &'static str,
+    dir: &Path,
+    source_label: &str,
+) -> Result<PathBuf, AlignError> {
     let filename = binary_filename(name);
-    if let Some(dir) = last_dir {
-        let candidate = dir.join(&filename);
-        if !candidate.exists() {
-            return Err(AlignError::BinaryNotFound {
-                name,
-                searched: format!("checked --last-dir {}", dir.display()),
-            });
+    let candidate = dir.join(&filename);
+    if !candidate.exists() {
+        return Err(AlignError::BinaryNotFound {
+            name,
+            searched: format!("checked {source_label} {}", dir.display()),
+        });
+    }
+    check_executable_file(name, &candidate)?;
+    Ok(candidate)
+}
+
+fn find_sibling_binaries(current_exe: Option<&Path>) -> Option<(PathBuf, PathBuf)> {
+    let exe = current_exe?;
+    let lastdb_name = binary_filename("lastdb");
+    let lastal_name = binary_filename("lastal");
+
+    let mut dirs_to_check: Vec<PathBuf> = Vec::with_capacity(2);
+    if let Ok(canon) = fs::canonicalize(exe) {
+        if let Some(parent) = canon.parent() {
+            if !parent.as_os_str().is_empty() {
+                dirs_to_check.push(parent.to_path_buf());
+            }
         }
-        check_executable_file(name, &candidate)?;
-        return Ok(candidate);
+    }
+    if let Some(parent) = exe.parent() {
+        if !parent.as_os_str().is_empty() && !dirs_to_check.iter().any(|d| d == parent) {
+            dirs_to_check.push(parent.to_path_buf());
+        }
     }
 
-    if let Some(path_var) = env::var_os("PATH") {
-        for entry in env::split_paths(&path_var) {
+    for dir in dirs_to_check {
+        let lastdb = dir.join(&lastdb_name);
+        let lastal = dir.join(&lastal_name);
+        if is_executable_candidate(&lastdb) && is_executable_candidate(&lastal) {
+            return Some((lastdb, lastal));
+        }
+    }
+    None
+}
+
+fn find_binary_in_path(
+    name: &'static str,
+    path_var: Option<&OsStr>,
+) -> Result<PathBuf, AlignError> {
+    let filename = binary_filename(name);
+    if let Some(path_var) = path_var {
+        for entry in env::split_paths(path_var) {
             if entry.as_os_str().is_empty() {
                 continue;
             }
@@ -511,6 +549,36 @@ fn find_binary(name: &'static str, last_dir: Option<&Path>) -> Result<PathBuf, A
         name,
         searched: "searched PATH".to_string(),
     })
+}
+
+fn resolve_last_binary_paths(
+    last_dir: Option<&Path>,
+    env_last_dir: Option<&OsStr>,
+    current_exe: Option<&Path>,
+    path_var: Option<&OsStr>,
+) -> Result<(PathBuf, PathBuf), AlignError> {
+    if let Some(dir) = last_dir {
+        let lastdb = find_binary_in_explicit_dir("lastdb", dir, "--last-dir")?;
+        let lastal = find_binary_in_explicit_dir("lastal", dir, "--last-dir")?;
+        return Ok((lastdb, lastal));
+    }
+
+    if let Some(raw_env_dir) = env_last_dir {
+        if !raw_env_dir.is_empty() {
+            let dir = Path::new(raw_env_dir);
+            let lastdb = find_binary_in_explicit_dir("lastdb", dir, ENV_LAST_DIR)?;
+            let lastal = find_binary_in_explicit_dir("lastal", dir, ENV_LAST_DIR)?;
+            return Ok((lastdb, lastal));
+        }
+    }
+
+    if let Some((lastdb, lastal)) = find_sibling_binaries(current_exe) {
+        return Ok((lastdb, lastal));
+    }
+
+    let lastdb = find_binary_in_path("lastdb", path_var)?;
+    let lastal = find_binary_in_path("lastal", path_var)?;
+    Ok((lastdb, lastal))
 }
 
 fn status_signal(status: ExitStatus) -> Option<i32> {
@@ -592,11 +660,24 @@ fn probe_version(program: &'static str, path: &Path) -> Result<String, AlignErro
         .unwrap_or_else(|| "unknown".to_string()))
 }
 
-/// Discovers `lastdb` and `lastal` from `--last-dir` (without falling back to `PATH`) or from `PATH`,
-/// then probes `--version` on both executables.
+/// Discovers `lastdb` and `lastal` with strict precedence:
+/// 1. Explicit `--last-dir` (no fallback if set)
+/// 2. `SYNTEN_LAST_DIR` environment variable when set and non-empty (no fallback if set)
+/// 3. Sibling directory of `std::env::current_exe()` only when both executable `lastdb` and
+///    `lastal` exist there (supports unpacked standalone and npm platform bundles)
+/// 4. `PATH` lookup
+///
+/// Then probes `--version` on both executables.
 pub fn discover_last_binaries(last_dir: Option<&Path>) -> Result<LastBinaries, AlignError> {
-    let lastdb = find_binary("lastdb", last_dir)?;
-    let lastal = find_binary("lastal", last_dir)?;
+    let env_last_dir = env::var_os(ENV_LAST_DIR);
+    let current_exe = env::current_exe().ok();
+    let path_var = env::var_os("PATH");
+    let (lastdb, lastal) = resolve_last_binary_paths(
+        last_dir,
+        env_last_dir.as_deref(),
+        current_exe.as_deref(),
+        path_var.as_deref(),
+    )?;
     let lastdb_version = probe_version("lastdb", &lastdb)?;
     let lastal_version = probe_version("lastal", &lastal)?;
     Ok(LastBinaries {
@@ -1394,6 +1475,41 @@ mod tests {
             "expected user-scoped temp fallback name, got: {name}"
         );
         assert_eq!(resolved.parent(), Some(tmp.as_path()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn find_sibling_binaries_prefers_canonical_target_parent_over_symlink_dir() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let target_dir = dir.path().join("target_bin");
+        let link_dir = dir.path().join("link_bin");
+        fs::create_dir_all(&target_dir).unwrap();
+        fs::create_dir_all(&link_dir).unwrap();
+
+        let make_exec = |p: &Path| {
+            fs::write(p, "#!/bin/sh\nexit 0\n").unwrap();
+            let mut perms = fs::metadata(p).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(p, perms).unwrap();
+        };
+
+        let target_exe = target_dir.join("synten");
+        make_exec(&target_exe);
+        make_exec(&target_dir.join("lastdb"));
+        make_exec(&target_dir.join("lastal"));
+
+        let link_exe = link_dir.join("synten");
+        symlink(&target_exe, &link_exe).unwrap();
+        make_exec(&link_dir.join("lastdb"));
+        make_exec(&link_dir.join("lastal"));
+
+        let (found_db, found_al) =
+            find_sibling_binaries(Some(&link_exe)).expect("should find sibling binaries");
+        let canon_target = fs::canonicalize(&target_dir).unwrap();
+        assert_eq!(found_db, canon_target.join("lastdb"));
+        assert_eq!(found_al, canon_target.join("lastal"));
     }
 
     #[cfg(unix)]

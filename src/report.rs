@@ -9,7 +9,7 @@ use thiserror::Error;
 
 use crate::io::{
     BedIndex, CompressionCodec, GeneRank, IoError, SyntenyBlock, create_writer, open_reader,
-    read_anchors, rebase_filename_to_dir, strip_anchors_ext, write_anchors_to_path,
+    read_anchors, rebase_filename_to_dir, strip_compression_ext, write_anchors_to_path,
 };
 use crate::scan::DEFAULT_INTRABOUND;
 
@@ -195,13 +195,19 @@ fn project_block<'a>(
     }))
 }
 
-/// Derives the default `.simple` output path from an `.anchors` input path
-/// (e.g., `A.B.anchors` -> `A.B.simple`, `A.B.anchors.zst` -> `A.B.simple`),
-/// optionally rebasing into `out_dir`.
+/// Derives the default `.simple` output path from an `.anchors` (or `.anchors.new`) input path
+/// by stripping any `.zst`/`.gz` compression suffix and replacing the final file extension with
+/// `.simple` (matching JCVI's `anchorfile.rsplit(".", 1)[0] + ".simple"` while preserving dots in
+/// parent directories), optionally rebasing into `out_dir`.
+///
+/// Examples:
+/// - `A.B.anchors` -> `A.B.simple`
+/// - `A.B.anchors.zst` -> `A.B.simple`
+/// - `A.B.anchors.new` -> `A.B.anchors.simple`
 pub fn default_simple_path(anchors_path: impl AsRef<Path>, out_dir: Option<&Path>) -> PathBuf {
-    let mut base = strip_anchors_ext(anchors_path).into_os_string();
-    base.push(".simple");
-    rebase_filename_to_dir(PathBuf::from(base), out_dir)
+    let stripped = strip_compression_ext(anchors_path);
+    let simple = stripped.with_extension("simple");
+    rebase_filename_to_dir(simple, out_dir)
 }
 
 /// Converts [`SyntenyBlock`] records into 6-column [`SimpleBlock`] summaries.
@@ -544,10 +550,12 @@ fn sweep_genome_depth(ranges: &[(u32, u32)], total_genes: usize) -> GenomeDepth 
         };
     }
 
+    // JCVI `range_depth` overlays half-open `[min_rank, max_rank)` block intervals over
+    // `[0, total_genes)`, so each block increments at `min_rank` and decrements at `max_rank`.
     let mut events: Vec<(usize, isize)> = Vec::with_capacity(ranges.len() * 2);
     for &(start, end) in ranges {
         let s = (start as usize).min(total_genes);
-        let e = (end as usize).saturating_add(1).min(total_genes);
+        let e = (end as usize).min(total_genes);
         if s < e {
             events.push((s, 1));
             events.push((e, -1));
@@ -631,7 +639,23 @@ pub fn compute_depth(
     }
 }
 
-/// Writes per-gene syntenic depth (`<gene_id>\t<depth>\n`) in natural-sorted BED order.
+fn write_genome_depth_rows<W: Write>(
+    writer: &mut W,
+    path: &Path,
+    bed: &BedIndex,
+    depth: &GenomeDepth,
+) -> Result<(), ReportError> {
+    for (gene, &d) in bed.genes().iter().zip(depth.per_gene_depths.iter()) {
+        writeln!(writer, "{}\t{d}", gene.gene_id).map_err(|source| IoError::WriteFile {
+            path: path.to_path_buf(),
+            source,
+        })?;
+    }
+    Ok(())
+}
+
+/// Writes per-gene syntenic depth (`<gene_id>\t<depth>\n`) for a single genome in natural-sorted
+/// BED order.
 pub fn write_depth_file(
     path: impl AsRef<Path>,
     bed: &BedIndex,
@@ -645,11 +669,41 @@ pub fn write_depth_file(
     }
     let path = path.as_ref();
     let mut writer = create_writer(path, CompressionCodec::None)?;
-    for (gene, &d) in bed.genes().iter().zip(depth.per_gene_depths.iter()) {
-        writeln!(writer, "{}\t{d}", gene.gene_id).map_err(|source| IoError::WriteFile {
-            path: path.to_path_buf(),
-            source,
-        })?;
+    write_genome_depth_rows(&mut writer, path, bed, depth)?;
+    writer.finish().map_err(|source| IoError::WriteFile {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    Ok(())
+}
+
+/// Writes per-gene syntenic depth (`<gene_id>\t<depth>\n`) for query — and subject when
+/// `result.subject.is_some()` (cross-species) — matching JCVI `synteny depth --depthfile`.
+pub fn write_depth_result(
+    path: impl AsRef<Path>,
+    result: &DepthResult,
+    qbed: &BedIndex,
+    sbed: &BedIndex,
+) -> Result<(), ReportError> {
+    if qbed.len() != result.query.per_gene_depths.len() {
+        return Err(ReportError::DepthLengthMismatch {
+            bed_len: qbed.len(),
+            depth_len: result.query.per_gene_depths.len(),
+        });
+    }
+    if let Some(subject) = &result.subject {
+        if sbed.len() != subject.per_gene_depths.len() {
+            return Err(ReportError::DepthLengthMismatch {
+                bed_len: sbed.len(),
+                depth_len: subject.per_gene_depths.len(),
+            });
+        }
+    }
+    let path = path.as_ref();
+    let mut writer = create_writer(path, CompressionCodec::None)?;
+    write_genome_depth_rows(&mut writer, path, qbed, &result.query)?;
+    if let Some(subject) = &result.subject {
+        write_genome_depth_rows(&mut writer, path, sbed, subject)?;
     }
     writer.finish().map_err(|source| IoError::WriteFile {
         path: path.to_path_buf(),

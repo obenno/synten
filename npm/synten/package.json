@@ -1,0 +1,47 @@
+{
+  "name": "synten",
+  "version": "0.1.0",
+  "description": "Native Rust comparative-genomics synteny engine (JCVI MCscan parity) with bundled upstream LAST",
+  "license": "MIT OR Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/obenno/synten.git",
+    "directory": "npm/synten"
+  },
+  "homepage": "https://github.com/obenno/synten#readme",
+  "bugs": {
+    "url": "https://github.com/obenno/synten/issues"
+  },
+  "keywords": [
+    "bioinformatics",
+    "genomics",
+    "synteny",
+    "comparative-genomics",
+    "mcscan",
+    "jcvi",
+    "last"
+  ],
+  "bin": {
+    "synten": "bin/synten.js"
+  },
+  "files": [
+    "bin/",
+    "lib/",
+    "README.md",
+    "LICENSE-MIT",
+    "LICENSE-APACHE",
+    "NOTICE"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "optionalDependencies": {
+    "synten-linux-x64": "0.1.0",
+    "synten-linux-arm64": "0.1.0",
+    "synten-darwin-x64": "0.1.0",
+    "synten-darwin-arm64": "0.1.0"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  }
+}

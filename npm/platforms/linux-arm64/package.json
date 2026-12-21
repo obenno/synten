@@ -1,0 +1,32 @@
+{
+  "name": "synten-linux-arm64",
+  "version": "0.1.0",
+  "description": "Linux arm64 native binaries for synten (MIT OR Apache-2.0) bundled with upstream LAST v1655 lastdb/lastal (GPL-3.0-or-later)",
+  "license": "(MIT OR Apache-2.0) AND GPL-3.0-or-later",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/obenno/synten.git",
+    "directory": "npm/platforms/linux-arm64"
+  },
+  "homepage": "https://github.com/obenno/synten#readme",
+  "bugs": {
+    "url": "https://github.com/obenno/synten/issues"
+  },
+  "os": [
+    "linux"
+  ],
+  "cpu": [
+    "arm64"
+  ],
+  "preferUnplugged": true,
+  "files": [
+    "bin/",
+    "LICENSE-MIT",
+    "LICENSE-APACHE",
+    "COPYING.GPL-3.0",
+    "NOTICE",
+    "LAST_BUILD_INFO.txt",
+    "build-last.sh",
+    "README.md"
+  ]
+}

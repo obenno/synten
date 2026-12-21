@@ -7,6 +7,14 @@ description = "Native Rust comparative-genomics synteny engine reproducing JCVI'
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/obenno/synten"
 readme = "README.md"
+exclude = [
+    "npm/**",
+    "scripts/**",
+    "docs/benchmarks/**",
+    "docs/dev-log/**",
+    ".github/**",
+    "tests/fixtures/arabidopsis_shinysyn/**",
+]
 keywords = ["bioinformatics", "genomics", "synteny", "comparative-genomics", "mcscan"]
 categories = ["science::bioinformatics", "command-line-utilities"]
 
