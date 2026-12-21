@@ -1,0 +1,64 @@
+synten
+Copyright (c) 2026 synten contributors
+
+===========================================================================
+1. synten (Rust Engine & CLI)
+===========================================================================
+
+All Rust source code and independently authored tooling in `synten` is
+dual-licensed under either:
+
+  - MIT License (see LICENSE-MIT), or
+  - Apache License, Version 2.0 (see LICENSE-APACHE)
+
+at your option.
+
+When installed from source via Cargo (`cargo install synten`), `synten`
+contains only pure-Rust code under `MIT OR Apache-2.0` and permissive
+Rust crate dependencies (see LICENSES.md). No GPL-licensed binaries are
+included in the Cargo crate.
+
+===========================================================================
+2. Upstream LAST (External / Optionally Bundled Aligner)
+===========================================================================
+
+Live sequence alignment invokes upstream LAST (`lastdb` and `lastal`)
+strictly as separate external OS subprocesses over standard command-line
+arguments and stdout/stderr pipes. `synten` never links against LAST
+statically, dynamically, or via C/C++ FFI.
+
+Standalone release archives and platform-specific npm packages may bundle
+unmodified compiled `lastdb` and `lastal` executables alongside `synten`
+as an aggregate distribution:
+
+  - Upstream project: LAST (Martin C. Frith)
+  - Repository: https://gitlab.com/mcfrith/last
+  - Pinned version: v1655
+  - Pinned commit: 74853097e479949c45736906b87b1ec9b1bd14a2
+  - License: GNU General Public License v3.0 or later (GPL-3.0-or-later)
+
+Whenever `lastdb` and `lastal` binaries are redistributed in a `synten`
+release archive or npm platform package:
+
+  1. A full copy of the GNU General Public License v3.0 (`COPYING.GPL-3.0`)
+     is included alongside the bundled binaries.
+  2. Exact matching Corresponding Source (`last-1655-source.tar.gz`,
+     matching commit `74853097e479949c45736906b87b1ec9b1bd14a2`) and the
+     reproducible build script (`scripts/build-last.sh`) are published
+     alongside the binary release assets on the same release host
+     (https://github.com/obenno/synten/releases) in accordance with
+     GPLv3 Section 6(d).
+  3. Users may always replace or bypass bundled LAST binaries by passing
+     `--last-dir <DIR>`, setting `SYNTEN_LAST_DIR`, installing `synten`
+     via Cargo with an external LAST installation on `PATH`, or running
+     offline saved-hit workflows without LAST installed.
+
+===========================================================================
+3. Reference Oracle Attribution (Test Fixtures Only)
+===========================================================================
+
+Offline golden test fixtures under `tests/fixtures/` were generated using
+the JCVI utility libraries (`tanghaibao/jcvi`, commit
+`90e3811f7c04293689b52be61be31d379806031e`, BSD-2-Clause) solely as a
+behavioral parity reference. `synten` contains no code copied from JCVI
+and does not ship JCVI at runtime.
