@@ -7,8 +7,16 @@
 
 ## Running Locally
 
+Downstream genome-level parity (offline, zero LAST/Python required, skipped in CI):
+
 ```bash
 cargo test --test arabidopsis_parity -- --ignored --nocapture
+```
+
+Full live end-to-end Arabidopsis CDS parity (`lastdb` → `lastal` → `blastfilter` → `scan` → `liftover` → `screen` → `depth` → `quota` → `--full` vs pinned `jcvi@90e3811`, downloads & caches Ensembl Plants r63 *A. thaliana* TAIR10 × *A. lyrata* v1.0 CDS/BED outside git):
+
+```bash
+scripts/bench/run-arabidopsis-parity.sh
 ```
 
 ## Pinned JCVI Commands

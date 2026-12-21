@@ -103,14 +103,18 @@ def compare_raw_last_data(a_path: Path, b_path: Path) -> dict[str, Any]:
 
 
 def classify_filtered_diffs(
-    a_path: Path, b_path: Path, max_samples: int = 10
+    a_path: Path,
+    b_path: Path,
+    max_samples: int = 10,
+    allow_qstart_qend_swap: bool = False,
 ) -> dict[str, Any]:
-    """Classify .last.filtered row differences into subnormal E-value formatting vs real diffs."""
+    """Classify .last.filtered row differences into benign formatting/orientation diffs vs real diffs."""
     a_lines = a_path.read_text(encoding="utf-8").splitlines()
     b_lines = b_path.read_text(encoding="utf-8").splitlines()
 
     exact_line_matches = 0
     subnormal_diffs = 0
+    qstart_qend_swaps = 0
     real_diffs = 0
     samples: list[dict[str, Any]] = []
 
@@ -123,21 +127,43 @@ def classify_filtered_diffs(
             continue
         pa = la.split("\t")
         pb = lb.split("\t")
-        if (
-            len(pa) == 12
-            and len(pb) == 12
-            and pa[:10] == pb[:10]
-            and pa[11] == pb[11]
+        if len(pa) != 12 or len(pb) != 12:
+            real_diffs += 1
+            continue
+
+        evalue_same = pa[10] == pb[10]
+        evalue_subnormal = (
+            not evalue_same
             and _is_subnormal_or_zero_evalue(pa[10])
             and _is_subnormal_or_zero_evalue(pb[10])
+        )
+        qcoords_same = pa[6:8] == pb[6:8]
+        qcoords_swapped = (
+            allow_qstart_qend_swap
+            and not qcoords_same
+            and pa[6] == pb[7]
+            and pa[7] == pb[6]
+        )
+
+        if (
+            pa[:6] == pb[:6]
+            and pa[8:10] == pb[8:10]
+            and pa[11] == pb[11]
+            and (evalue_same or evalue_subnormal)
+            and (qcoords_same or qcoords_swapped)
         ):
-            subnormal_diffs += 1
+            if evalue_subnormal:
+                subnormal_diffs += 1
+            if qcoords_swapped:
+                qstart_qend_swaps += 1
             if len(samples) < max_samples:
                 samples.append(
                     {
                         "row": row_num,
                         "query": pa[0],
                         "subject": pa[1],
+                        "synten_qcoords": pa[6:8],
+                        "jcvi_qcoords": pb[6:8],
                         "synten_evalue": pa[10],
                         "jcvi_evalue": pb[10],
                     }
@@ -154,6 +180,7 @@ def classify_filtered_diffs(
         "exact_set": set(a_lines) == set(b_lines),
         "exact_line_matches": exact_line_matches,
         "subnormal_evalue_format_diffs": subnormal_diffs,
+        "qstart_qend_swap_diffs": qstart_qend_swaps,
         "real_diffs": real_diffs,
         "semantic_exact": real_diffs == 0 and len(a_lines) == len(b_lines),
         "subnormal_diff_samples": samples,
