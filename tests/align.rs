@@ -1472,10 +1472,39 @@ fn unix_temp_cache_fallback_is_per_user_0700_and_rejects_symlinks() {
 }
 
 #[cfg(unix)]
+fn force_align_prot_cmd(
+    exe: &Path,
+    work_dir: &Path,
+    cache_dir: &Path,
+    path_env: impl AsRef<std::ffi::OsStr>,
+    synten_last_dir: Option<&Path>,
+) -> std::process::Command {
+    let mut cmd = std::process::Command::new(exe);
+    cmd.current_dir(work_dir).env("PATH", path_env);
+    match synten_last_dir {
+        Some(dir) => {
+            cmd.env("SYNTEN_LAST_DIR", dir);
+        }
+        None => {
+            cmd.env_remove("SYNTEN_LAST_DIR");
+        }
+    }
+    cmd.args([
+        "ortholog",
+        "A",
+        "B",
+        "--dbtype",
+        "prot",
+        "--force-align",
+        "--cache-dir",
+    ])
+    .arg(cache_dir);
+    cmd
+}
+
+#[cfg(unix)]
 #[test]
 fn cli_last_discovery_env_var_and_precedence() {
-    use std::process::Command;
-
     let dir = TempDir::new().expect("tempdir");
     let env_bin = dir.path().join("env_bin");
     let cli_bin = dir.path().join("cli_bin");
@@ -1499,22 +1528,11 @@ fn cli_last_discovery_env_var_and_precedence() {
     fs::write(work_dir.join("A.pep"), ">A1g01\nMKTLL\n").unwrap();
     fs::write(work_dir.join("B.pep"), ">B1g01\nMKTLL\n").unwrap();
 
+    let synten_exe = Path::new(env!("CARGO_BIN_EXE_synten"));
+
     // 1) SYNTEN_LAST_DIR discovers LAST even with PATH="".
     let prov_env = dir.path().join("prov_env.json");
-    let out_env = Command::new(env!("CARGO_BIN_EXE_synten"))
-        .current_dir(&work_dir)
-        .env("PATH", "")
-        .env("SYNTEN_LAST_DIR", &env_bin)
-        .args([
-            "ortholog",
-            "A",
-            "B",
-            "--dbtype",
-            "prot",
-            "--force-align",
-            "--cache-dir",
-        ])
-        .arg(&cache_dir)
+    let out_env = force_align_prot_cmd(synten_exe, &work_dir, &cache_dir, "", Some(&env_bin))
         .args(["--provenance"])
         .arg(&prov_env)
         .output()
@@ -1533,26 +1551,19 @@ fn cli_last_discovery_env_var_and_precedence() {
 
     // 2) Explicit --last-dir overrides SYNTEN_LAST_DIR (even when SYNTEN_LAST_DIR is invalid).
     let prov_cli = dir.path().join("prov_cli.json");
-    let out_cli = Command::new(env!("CARGO_BIN_EXE_synten"))
-        .current_dir(&work_dir)
-        .env("PATH", &path_bin)
-        .env("SYNTEN_LAST_DIR", &empty_bin)
-        .args([
-            "ortholog",
-            "A",
-            "B",
-            "--dbtype",
-            "prot",
-            "--force-align",
-            "--last-dir",
-        ])
-        .arg(&cli_bin)
-        .args(["--cache-dir"])
-        .arg(&cache_dir)
-        .args(["--provenance"])
-        .arg(&prov_cli)
-        .output()
-        .expect("run ortholog with --last-dir overriding SYNTEN_LAST_DIR");
+    let out_cli = force_align_prot_cmd(
+        synten_exe,
+        &work_dir,
+        &cache_dir,
+        &path_bin,
+        Some(&empty_bin),
+    )
+    .arg("--last-dir")
+    .arg(&cli_bin)
+    .arg("--provenance")
+    .arg(&prov_cli)
+    .output()
+    .expect("run ortholog with --last-dir overriding SYNTEN_LAST_DIR");
     assert!(
         out_cli.status.success(),
         "--last-dir override failed: {}",
@@ -1566,22 +1577,15 @@ fn cli_last_discovery_env_var_and_precedence() {
     assert!(cli_log.is_file(), "expected cli_bin to be invoked");
 
     // 3) Invalid SYNTEN_LAST_DIR fails fast WITHOUT falling back to valid LAST on PATH.
-    let out_invalid_env = Command::new(env!("CARGO_BIN_EXE_synten"))
-        .current_dir(&work_dir)
-        .env("PATH", &path_bin)
-        .env("SYNTEN_LAST_DIR", &empty_bin)
-        .args([
-            "ortholog",
-            "A",
-            "B",
-            "--dbtype",
-            "prot",
-            "--force-align",
-            "--cache-dir",
-        ])
-        .arg(&cache_dir)
-        .output()
-        .expect("run ortholog with invalid SYNTEN_LAST_DIR");
+    let out_invalid_env = force_align_prot_cmd(
+        synten_exe,
+        &work_dir,
+        &cache_dir,
+        &path_bin,
+        Some(&empty_bin),
+    )
+    .output()
+    .expect("run ortholog with invalid SYNTEN_LAST_DIR");
     assert_eq!(
         out_invalid_env.status.code(),
         Some(1),
@@ -1600,24 +1604,17 @@ fn cli_last_discovery_env_var_and_precedence() {
 
     // 4) Empty SYNTEN_LAST_DIR="" is treated as unset and falls through to PATH.
     let prov_empty_env = dir.path().join("prov_empty_env.json");
-    let out_empty_env = Command::new(env!("CARGO_BIN_EXE_synten"))
-        .current_dir(&work_dir)
-        .env("PATH", &path_bin)
-        .env("SYNTEN_LAST_DIR", "")
-        .args([
-            "ortholog",
-            "A",
-            "B",
-            "--dbtype",
-            "prot",
-            "--force-align",
-            "--cache-dir",
-        ])
-        .arg(&cache_dir)
-        .args(["--provenance"])
-        .arg(&prov_empty_env)
-        .output()
-        .expect("run ortholog with empty SYNTEN_LAST_DIR");
+    let out_empty_env = force_align_prot_cmd(
+        synten_exe,
+        &work_dir,
+        &cache_dir,
+        &path_bin,
+        Some(Path::new("")),
+    )
+    .arg("--provenance")
+    .arg(&prov_empty_env)
+    .output()
+    .expect("run ortholog with empty SYNTEN_LAST_DIR");
     assert!(
         out_empty_env.status.success(),
         "empty SYNTEN_LAST_DIR should fall through to PATH: {}",
@@ -1635,7 +1632,6 @@ fn cli_last_discovery_env_var_and_precedence() {
 #[test]
 fn cli_last_discovery_sibling_of_exe_and_partial_fallthrough() {
     use std::os::unix::fs::{PermissionsExt, symlink};
-    use std::process::Command;
 
     let dir = TempDir::new().expect("tempdir");
     let bundle_dir = dir.path().join("bundle_bin");
@@ -1695,21 +1691,8 @@ fn cli_last_discovery_sibling_of_exe_and_partial_fallthrough() {
 
     // 1) Sibling discovery: both lastdb & lastal exist beside copied synten -> works with PATH="".
     let prov_bundle = dir.path().join("prov_bundle.json");
-    let out_bundle = Command::new(&bundle_exe)
-        .current_dir(&work_dir)
-        .env("PATH", "")
-        .env_remove("SYNTEN_LAST_DIR")
-        .args([
-            "ortholog",
-            "A",
-            "B",
-            "--dbtype",
-            "prot",
-            "--force-align",
-            "--cache-dir",
-        ])
-        .arg(&cache_dir)
-        .args(["--provenance"])
+    let out_bundle = force_align_prot_cmd(&bundle_exe, &work_dir, &cache_dir, "", None)
+        .arg("--provenance")
         .arg(&prov_bundle)
         .output()
         .expect("run bundled synten");
@@ -1730,21 +1713,8 @@ fn cli_last_discovery_sibling_of_exe_and_partial_fallthrough() {
 
     // 2) Symlink pointing at bundled synten still discovers sibling lastdb/lastal with PATH="".
     let prov_symlink = dir.path().join("prov_symlink.json");
-    let out_symlink = Command::new(&symlink_exe)
-        .current_dir(&work_dir)
-        .env("PATH", "")
-        .env_remove("SYNTEN_LAST_DIR")
-        .args([
-            "ortholog",
-            "A",
-            "B",
-            "--dbtype",
-            "prot",
-            "--force-align",
-            "--cache-dir",
-        ])
-        .arg(&cache_dir)
-        .args(["--provenance"])
+    let out_symlink = force_align_prot_cmd(&symlink_exe, &work_dir, &cache_dir, "", None)
+        .arg("--provenance")
         .arg(&prov_symlink)
         .output()
         .expect("run symlinked bundled synten");
@@ -1759,26 +1729,39 @@ fn cli_last_discovery_sibling_of_exe_and_partial_fallthrough() {
         "expected bundled lastdb via symlink:\n{prov_symlink_json}"
     );
 
+    // 2b) Even when the symlink's directory also contains lastdb/lastal, canonical target's
+    //     sibling directory takes precedence for consistent Linux/macOS behavior.
+    let link_log = dir.path().join("link.log");
+    install_mock_last(&link_dir, "1655-link", &link_log, &golden.join("A.B.last"));
+    let prov_symlink_prec = dir.path().join("prov_symlink_prec.json");
+    let out_symlink_prec = force_align_prot_cmd(&symlink_exe, &work_dir, &cache_dir, "", None)
+        .arg("--provenance")
+        .arg(&prov_symlink_prec)
+        .output()
+        .expect("run symlinked bundled synten when both dirs have LAST");
+    assert!(
+        out_symlink_prec.status.success(),
+        "symlink precedence test failed: {}",
+        String::from_utf8_lossy(&out_symlink_prec.stderr)
+    );
+    let prov_symlink_prec_json = fs::read_to_string(&prov_symlink_prec).unwrap();
+    assert!(
+        prov_symlink_prec_json.contains("\"lastdb_version\": \"lastdb 1655-bundle\""),
+        "canonical target sibling dir must take precedence over symlink dir:\n{prov_symlink_prec_json}"
+    );
+    assert!(
+        !link_log.exists(),
+        "symlink dir's LAST should not be invoked when canonical target dir has LAST"
+    );
+
     // 3) SYNTEN_LAST_DIR overrides sibling-of-exe (valid overrides; invalid fails fast without sibling fallback).
     let prov_env_override = dir.path().join("prov_env_override.json");
-    let out_env_override = Command::new(&bundle_exe)
-        .current_dir(&work_dir)
-        .env("PATH", "")
-        .env("SYNTEN_LAST_DIR", &env_bin)
-        .args([
-            "ortholog",
-            "A",
-            "B",
-            "--dbtype",
-            "prot",
-            "--force-align",
-            "--cache-dir",
-        ])
-        .arg(&cache_dir)
-        .args(["--provenance"])
-        .arg(&prov_env_override)
-        .output()
-        .expect("run bundled synten with SYNTEN_LAST_DIR override");
+    let out_env_override =
+        force_align_prot_cmd(&bundle_exe, &work_dir, &cache_dir, "", Some(&env_bin))
+            .arg("--provenance")
+            .arg(&prov_env_override)
+            .output()
+            .expect("run bundled synten with SYNTEN_LAST_DIR override");
     assert!(
         out_env_override.status.success(),
         "SYNTEN_LAST_DIR override over sibling failed: {}",
@@ -1791,22 +1774,10 @@ fn cli_last_discovery_sibling_of_exe_and_partial_fallthrough() {
         "SYNTEN_LAST_DIR must take precedence over sibling-of-exe"
     );
 
-    let out_invalid_env_no_sibling = Command::new(&bundle_exe)
-        .current_dir(&work_dir)
-        .env("PATH", "")
-        .env("SYNTEN_LAST_DIR", &empty_env_bin)
-        .args([
-            "ortholog",
-            "A",
-            "B",
-            "--dbtype",
-            "prot",
-            "--force-align",
-            "--cache-dir",
-        ])
-        .arg(&cache_dir)
-        .output()
-        .expect("run bundled synten with invalid SYNTEN_LAST_DIR");
+    let out_invalid_env_no_sibling =
+        force_align_prot_cmd(&bundle_exe, &work_dir, &cache_dir, "", Some(&empty_env_bin))
+            .output()
+            .expect("run bundled synten with invalid SYNTEN_LAST_DIR");
     assert_eq!(
         out_invalid_env_no_sibling.status.code(),
         Some(1),
@@ -1820,22 +1791,10 @@ fn cli_last_discovery_sibling_of_exe_and_partial_fallthrough() {
     // 4) Partial sibling dir (only lastdb, missing lastal) falls through to PATH.
     let partial_exe = copy_exe_into(&partial_dir);
     write_executable_script(&partial_dir, "lastdb", "printf 'lastdb 1655-partial\\n'");
-    let out_partial_empty_path = Command::new(&partial_exe)
-        .current_dir(&work_dir)
-        .env("PATH", "")
-        .env_remove("SYNTEN_LAST_DIR")
-        .args([
-            "ortholog",
-            "A",
-            "B",
-            "--dbtype",
-            "prot",
-            "--force-align",
-            "--cache-dir",
-        ])
-        .arg(&cache_dir)
-        .output()
-        .expect("run partial sibling synten with PATH=''");
+    let out_partial_empty_path =
+        force_align_prot_cmd(&partial_exe, &work_dir, &cache_dir, "", None)
+            .output()
+            .expect("run partial sibling synten with PATH=''");
     assert_eq!(
         out_partial_empty_path.status.code(),
         Some(1),
@@ -1848,24 +1807,12 @@ fn cli_last_discovery_sibling_of_exe_and_partial_fallthrough() {
     );
 
     let prov_partial_path = dir.path().join("prov_partial_path.json");
-    let out_partial_with_path = Command::new(&partial_exe)
-        .current_dir(&work_dir)
-        .env("PATH", &path_bin)
-        .env_remove("SYNTEN_LAST_DIR")
-        .args([
-            "ortholog",
-            "A",
-            "B",
-            "--dbtype",
-            "prot",
-            "--force-align",
-            "--cache-dir",
-        ])
-        .arg(&cache_dir)
-        .args(["--provenance"])
-        .arg(&prov_partial_path)
-        .output()
-        .expect("run partial sibling synten with PATH");
+    let out_partial_with_path =
+        force_align_prot_cmd(&partial_exe, &work_dir, &cache_dir, &path_bin, None)
+            .arg("--provenance")
+            .arg(&prov_partial_path)
+            .output()
+            .expect("run partial sibling synten with PATH");
     assert!(
         out_partial_with_path.status.success(),
         "partial sibling with valid PATH should succeed: {}",
@@ -1888,20 +1835,7 @@ fn cli_last_discovery_sibling_of_exe_and_partial_fallthrough() {
         perms.set_mode(0o644);
         fs::set_permissions(&nonexec_lastal, perms).unwrap();
     }
-    let out_nonexec = Command::new(&nonexec_exe)
-        .current_dir(&work_dir)
-        .env("PATH", "")
-        .env_remove("SYNTEN_LAST_DIR")
-        .args([
-            "ortholog",
-            "A",
-            "B",
-            "--dbtype",
-            "prot",
-            "--force-align",
-            "--cache-dir",
-        ])
-        .arg(&cache_dir)
+    let out_nonexec = force_align_prot_cmd(&nonexec_exe, &work_dir, &cache_dir, "", None)
         .output()
         .expect("run non-executable sibling synten with PATH=''");
     assert_eq!(out_nonexec.status.code(), Some(1));
@@ -1913,20 +1847,7 @@ fn cli_last_discovery_sibling_of_exe_and_partial_fallthrough() {
 
     // 6) Standalone exe with neither lastdb nor lastal beside it falls through to PATH and fails under PATH="".
     let alone_exe = copy_exe_into(&alone_dir);
-    let out_alone = Command::new(&alone_exe)
-        .current_dir(&work_dir)
-        .env("PATH", "")
-        .env_remove("SYNTEN_LAST_DIR")
-        .args([
-            "ortholog",
-            "A",
-            "B",
-            "--dbtype",
-            "prot",
-            "--force-align",
-            "--cache-dir",
-        ])
-        .arg(&cache_dir)
+    let out_alone = force_align_prot_cmd(&alone_exe, &work_dir, &cache_dir, "", None)
         .output()
         .expect("run standalone synten with PATH=''");
     assert_eq!(out_alone.status.code(), Some(1));

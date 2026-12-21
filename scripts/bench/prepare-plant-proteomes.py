@@ -15,7 +15,6 @@ from __future__ import annotations
 
 import argparse
 import gzip
-import hashlib
 import json
 import os
 import re
@@ -24,6 +23,12 @@ import sys
 import urllib.request
 from pathlib import Path
 from typing import Any
+
+_SCRIPT_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPT_DIR)
+
+from bench_utils import natsort_key, sha256_file  # noqa: E402
 
 ENSEMBL_PLANTS_RELEASE = "release-63"
 BASE_URL = f"https://ftp.ensemblgenomes.ebi.ac.uk/pub/plants/{ENSEMBL_PLANTS_RELEASE}"
@@ -67,28 +72,6 @@ SPECIES: tuple[dict[str, str], ...] = (
 
 GENE_RE = re.compile(r"\bgene:(\S+)")
 GFF_ID_RE = re.compile(r"(?:^|;)ID=(?:gene:)?([^;]+)")
-NAT_CHUNK_RE = re.compile(r"(\d+)")
-
-
-def natsort_key(text: str) -> list[tuple[int, int | str]]:
-    """Natural sort key matching JCVI/synten chromosome ordering."""
-    parts: list[tuple[int, int | str]] = []
-    for chunk in NAT_CHUNK_RE.split(text):
-        if not chunk:
-            continue
-        if chunk.isdigit():
-            parts.append((0, int(chunk)))
-        else:
-            parts.append((1, chunk))
-    return parts
-
-
-def sha256_file(path: Path) -> str:
-    h = hashlib.sha256()
-    with path.open("rb") as fh:
-        for chunk in iter(lambda: fh.read(1 << 20), b""):
-            h.update(chunk)
-    return h.hexdigest()
 
 
 def download_file(url: str, dest: Path, force: bool = False) -> None:

@@ -42,12 +42,13 @@ For every tagged release on `https://github.com/obenno/synten/releases`:
    ```bash
    scripts/build-last.sh --source-tarball-out dist/last-1655-source.tar.gz
    ```
-2. Upload **`last-1655-source.tar.gz`** and **`last-1655-source.tar.gz.sha256`**
-   as release assets alongside every standalone archive (`synten-<version>-<target>.tar.gz`)
-   and platform bundle.
-3. Keep `scripts/build-last.sh` (the complete build instructions / scripts
-   used to compile `lastdb` and `lastal`) both in the tagged repository tree
-   and referenced in every bundle's `NOTICE` and `LAST_BUILD_INFO.txt`.
+2. Upload **`last-1655-source.tar.gz`**, **`last-1655-source.tar.gz.sha256`**,
+   and **`build-last.sh`** (copied from `scripts/build-last.sh`) as release
+   assets alongside every standalone archive (`synten-<version>-<target>.tar.gz`)
+   and platform bundle, and include them in `SHA256SUMS.txt`.
+3. Include `build-last.sh` (copied from `scripts/build-last.sh`) directly
+   inside every standalone archive and npm platform package, as well as in the
+   tagged repository tree and referenced in `NOTICE` and `LAST_BUILD_INFO.txt`.
 4. Verify offline reproducibility from the published source tarball:
    ```bash
    scripts/build-last.sh \
@@ -71,15 +72,18 @@ Every Linux and macOS standalone archive **must** contain:
 - `COPYING.GPL-3.0` — full GNU General Public License v3.0 text copied
   from upstream LAST's `COPYING.txt`
 - `NOTICE` — clear license boundary notice and Corresponding Source link
+- `LICENSES.md` — concise summary of `synten`, crate, and LAST licenses
 - `LAST_BUILD_INFO.txt` — exact commit SHA (`74853097e479949c45736906b87b1ec9b1bd14a2`),
   `lastdb --version` / `lastal --version` outputs, compiler/flags, and
   Corresponding Source URL
+- `build-last.sh` — reproducible LAST build script copied from `scripts/build-last.sh`
+- `README.md` — project overview and usage documentation
 
-### B. npm Platform Optional Packages (`@synten/<platform>` / `synten-<platform>`)
+### B. npm Platform Optional Packages (`synten-<platform>`)
 
-- **Top-level launcher package (`synten`):** Contains only JS launcher code
-  and `MIT OR Apache-2.0` license files (`LICENSE-MIT`, `LICENSE-APACHE`,
-  `NOTICE`); contains **no** compiled binaries.
+- **Top-level launcher package (`synten`):** Contains only JS launcher code,
+  `README.md`, and `MIT OR Apache-2.0` license files (`LICENSE-MIT`,
+  `LICENSE-APACHE`, `NOTICE`); contains **no** compiled binaries.
 - **Platform optional packages (Linux `x64`/`arm64`, macOS `x64`/`arm64`):**
   Every platform package that ships `bin/lastdb` and `bin/lastal` **must**
   include:
@@ -89,9 +93,10 @@ Every Linux and macOS standalone archive **must** contain:
   - `NOTICE` (with Corresponding Source URL pointing to the matching GitHub
     Release asset `last-1655-source.tar.gz`)
   - `LAST_BUILD_INFO.txt`
-  - Accurate package metadata (`license` and `README.md` clearly noting
-    `MIT OR Apache-2.0` for `synten` and `GPL-3.0-or-later` for bundled
-    LAST).
+  - `build-last.sh` (reproducible LAST build script copied from `scripts/build-last.sh`)
+  - `README.md` (documenting the `MIT OR Apache-2.0` / `GPL-3.0-or-later`
+    boundary and Corresponding Source location)
+  - Accurate package metadata (`license: "(MIT OR Apache-2.0) AND GPL-3.0-or-later"`).
 
 ---
 
@@ -123,9 +128,9 @@ always use `synten` cleanly:
 Before publishing any release containing `lastdb`/`lastal` binaries:
 
 - [ ] `scripts/build-last.sh` verified exact commit `74853097e479949c45736906b87b1ec9b1bd14a2`
-- [ ] `last-1655-source.tar.gz` and `.sha256` built and attached to the GitHub Release
-- [ ] Every standalone `.tar.gz` contains `LICENSE-MIT`, `LICENSE-APACHE`, `COPYING.GPL-3.0`, `NOTICE`, and `LAST_BUILD_INFO.txt`
-- [ ] Every npm platform package contains `LICENSE-MIT`, `LICENSE-APACHE`, `COPYING.GPL-3.0`, `NOTICE`, and `LAST_BUILD_INFO.txt`
+- [ ] `last-1655-source.tar.gz`, `last-1655-source.tar.gz.sha256`, and `build-last.sh` built/staged and attached to the GitHub Release (and listed in `SHA256SUMS.txt`)
+- [ ] Every standalone `.tar.gz` contains `LICENSE-MIT`, `LICENSE-APACHE`, `COPYING.GPL-3.0`, `NOTICE`, `LICENSES.md`, `LAST_BUILD_INFO.txt`, `build-last.sh`, and `README.md`
+- [ ] Every npm platform package contains `LICENSE-MIT`, `LICENSE-APACHE`, `COPYING.GPL-3.0`, `NOTICE`, `LAST_BUILD_INFO.txt`, `build-last.sh`, and `README.md`
 - [ ] `cargo package --list` contains only pure-Rust `MIT OR Apache-2.0` files (zero LAST binaries)
 - [ ] Offline `PATH=""` smoke test passes on pure-Rust `cargo install` build
 - [ ] Live smoke test passes on standalone and npm bundles using bundled sibling `lastdb`/`lastal`

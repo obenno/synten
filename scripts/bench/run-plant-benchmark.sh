@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
 usage() {
   cat <<'EOF'
 Usage: scripts/bench/run-plant-benchmark.sh [OPTIONS]
@@ -31,6 +33,19 @@ die() {
   exit 1
 }
 
+host_platform_slug() {
+  local os arch
+  os="$(uname -s)"
+  arch="$(uname -m)"
+  case "${os}:${arch}" in
+    Linux:x86_64|Linux:amd64) echo "linux-x64" ;;
+    Linux:aarch64|Linux:arm64) echo "linux-arm64" ;;
+    Darwin:x86_64) echo "darwin-x64" ;;
+    Darwin:arm64|Darwin:aarch64) echo "darwin-arm64" ;;
+    *) die "unsupported host platform for npm bundle selection: ${os}/${arch}" ;;
+  esac
+}
+
 DATA_DIR=""
 WORK_DIR=""
 SYNTEN_BIN=""
@@ -42,16 +57,53 @@ OUT_JSON=""
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --data-dir) DATA_DIR="$2"; shift 2 ;;
-    --work-dir) WORK_DIR="$2"; shift 2 ;;
-    --synten-bin) SYNTEN_BIN="$2"; shift 2 ;;
-    --last-dir) LAST_DIR="$2"; shift 2 ;;
-    --dist-dir) DIST_DIR="$2"; shift 2 ;;
-    --jcvi-python) JCVI_PYTHON="$2"; shift 2 ;;
-    --cpus) CPUS="$2"; shift 2 ;;
-    --out-json) OUT_JSON="$2"; shift 2 ;;
-    -h|--help) usage; exit 0 ;;
-    *) die "unknown argument: $1" ;;
+    --data-dir)
+      [[ $# -ge 2 ]] || die "--data-dir requires a value"
+      DATA_DIR="$2"
+      shift 2
+      ;;
+    --work-dir)
+      [[ $# -ge 2 ]] || die "--work-dir requires a value"
+      WORK_DIR="$2"
+      shift 2
+      ;;
+    --synten-bin)
+      [[ $# -ge 2 ]] || die "--synten-bin requires a value"
+      SYNTEN_BIN="$2"
+      shift 2
+      ;;
+    --last-dir)
+      [[ $# -ge 2 ]] || die "--last-dir requires a value"
+      LAST_DIR="$2"
+      shift 2
+      ;;
+    --dist-dir)
+      [[ $# -ge 2 ]] || die "--dist-dir requires a value"
+      DIST_DIR="$2"
+      shift 2
+      ;;
+    --jcvi-python)
+      [[ $# -ge 2 ]] || die "--jcvi-python requires a value"
+      JCVI_PYTHON="$2"
+      shift 2
+      ;;
+    --cpus)
+      [[ $# -ge 2 ]] || die "--cpus requires a value"
+      CPUS="$2"
+      shift 2
+      ;;
+    --out-json)
+      [[ $# -ge 2 ]] || die "--out-json requires a value"
+      OUT_JSON="$2"
+      shift 2
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    *)
+      die "unknown argument: $1"
+      ;;
   esac
 done
 
@@ -87,10 +139,15 @@ command -v node >/dev/null 2>&1 || die "node is required"
 command -v npm >/dev/null 2>&1 || die "npm is required"
 command -v python3 >/dev/null 2>&1 || die "python3 is required"
 
-PLATFORM_TGZ="$(ls "${DIST_DIR}"/synten-linux-x64-*.tgz "${DIST_DIR}"/synten-linux-arm64-*.tgz "${DIST_DIR}"/synten-darwin-*.tgz 2>/dev/null | head -n 1 || true)"
-MAIN_TGZ="$(ls "${DIST_DIR}"/synten-[0-9]*.tgz 2>/dev/null | head -n 1 || true)"
-[[ -f "$PLATFORM_TGZ" ]] || die "npm platform tarball not found in ${DIST_DIR}"
-[[ -f "$MAIN_TGZ" ]] || die "npm main tarball not found in ${DIST_DIR}"
+HOST_SLUG="$(host_platform_slug)"
+shopt -s nullglob
+PLATFORM_MATCHES=("${DIST_DIR}/synten-${HOST_SLUG}-"*.tgz)
+MAIN_MATCHES=("${DIST_DIR}/synten-"[0-9]*.tgz)
+shopt -u nullglob
+[[ ${#PLATFORM_MATCHES[@]} -gt 0 ]] || die "npm platform tarball for ${HOST_SLUG} not found in ${DIST_DIR}"
+[[ ${#MAIN_MATCHES[@]} -gt 0 ]] || die "npm main tarball not found in ${DIST_DIR}"
+PLATFORM_TGZ="${PLATFORM_MATCHES[0]}"
+MAIN_TGZ="${MAIN_MATCHES[0]}"
 
 echo "==> Installing packed npm bundle into ${WORK_DIR}/npm-prefix"
 NPM_PREFIX="${WORK_DIR}/npm-prefix"
@@ -112,11 +169,10 @@ NPM_SYNTEN_BIN="${NPM_PREFIX}/node_modules/.bin/synten"
 
 echo "==> Running full 50K x 50K plant benchmark suite (cpus=${CPUS})"
 python3 - \
-  "$DATA_DIR" "$WORK_DIR" "$SYNTEN_BIN" "$LAST_DIR" "$NPM_SYNTEN_BIN" \
+  "$SCRIPT_DIR" "$DATA_DIR" "$WORK_DIR" "$SYNTEN_BIN" "$LAST_DIR" "$NPM_SYNTEN_BIN" \
   "$JCVI_PYTHON" "$CPUS" "$OUT_JSON" <<'PYEOF'
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 import platform
@@ -130,6 +186,7 @@ from pathlib import Path
 from typing import Any
 
 (
+    script_dir_s,
     data_dir_s,
     work_dir_s,
     synten_bin_s,
@@ -138,7 +195,17 @@ from typing import Any
     jcvi_python_s,
     cpus_s,
     out_json_s,
-) = sys.argv[1:9]
+) = sys.argv[1:10]
+
+if script_dir_s not in sys.path:
+    sys.path.insert(0, script_dir_s)
+
+from bench_utils import (  # noqa: E402
+    classify_filtered_diffs,
+    compare_raw_last_data,
+    natsort_key,
+    sha256_file,
+)
 
 DATA_DIR = Path(data_dir_s)
 WORK_DIR = Path(work_dir_s)
@@ -155,14 +222,6 @@ ZSTD_BIN = Path(shutil.which("zstd") or "")
 TIME_RSS_RE = re.compile(r"Maximum resident set size \(kbytes\):\s*(\d+)")
 TIME_USER_RE = re.compile(r"User time \(seconds\):\s*([0-9.]+)")
 TIME_SYS_RE = re.compile(r"System time \(seconds\):\s*([0-9.]+)")
-
-
-def sha256_file(path: Path) -> str:
-    h = hashlib.sha256()
-    with path.open("rb") as fh:
-        for chunk in iter(lambda: fh.read(1 << 20), b""):
-            h.update(chunk)
-    return h.hexdigest()
 
 
 def dir_bytes(path: Path) -> int:
@@ -288,15 +347,6 @@ def parse_anchors(path: Path) -> list[list[tuple[str, str, str]]]:
 
 def load_bed_ranks(path: Path) -> dict[str, tuple[str, int]]:
     rows = []
-    nat_re = re.compile(r"(\d+)")
-
-    def natsort_key(s: str) -> list[tuple[int, int | str]]:
-        return [
-            (0, int(c)) if c.isdigit() else (1, c)
-            for c in nat_re.split(s)
-            if c
-        ]
-
     with path.open("r", encoding="utf-8") as fh:
         for line in fh:
             if not line.strip():
@@ -304,7 +354,9 @@ def load_bed_ranks(path: Path) -> dict[str, tuple[str, int]]:
             p = line.rstrip("\n").split("\t")
             rows.append((p[0], int(p[1]) + 1, p[3]))
     rows.sort(key=lambda r: (natsort_key(r[0]), r[1], r[2]))
-    return {accn: (seqid, idx) for idx, (seqid, _start, accn) in enumerate(rows)}
+    return {
+        gene_id: (seqid, rank) for rank, (seqid, _start, gene_id) in enumerate(rows)
+    }
 
 
 def analyze_quota_graph(
@@ -323,7 +375,7 @@ def analyze_quota_graph(
     x_intervals: dict[str, list[tuple[int, int, int]]] = defaultdict(list)
     y_intervals: dict[str, list[tuple[int, int, int]]] = defaultdict(list)
 
-    for idx, blk in enumerate(blocks):
+    for block_id, blk in enumerate(blocks):
         qset = {q for q, _s, _sc in blk}
         sset = {s for _q, s, _sc in blk}
         w = min(len(qset), len(sset))
@@ -343,8 +395,8 @@ def analyze_quota_graph(
         smax = max(r for _c, r in s_ranks) - nm
         if smax < smin:
             smin, smax = smax, smin
-        x_intervals[qchr].append((qmin, qmax, idx))
-        y_intervals[schr].append((smin, smax, idx))
+        x_intervals[qchr].append((qmin, qmax, block_id))
+        y_intervals[schr].append((smin, smax, block_id))
 
     def sweep_cliques(
         by_chr: dict[str, list[tuple[int, int, int]]], cap: int
@@ -634,11 +686,12 @@ results["timings"]["cargo_saved_ortholog_auto"] = run_timed(
 
 # Decompress .last.zst to plain .last for plain-text / --jcvi-compat and per-stage timings
 plain_last = WORK_DIR / "gmax.mtru.last.plain"
-subprocess.run(
-    [str(ZSTD_BIN), "-dc", str(cargo_cold_dir / "gmax.mtru.last.zst")],
-    stdout=plain_last.open("wb"),
-    check=True,
-)
+with plain_last.open("wb") as out_fh:
+    subprocess.run(
+        [str(ZSTD_BIN), "-dc", str(cargo_cold_dir / "gmax.mtru.last.zst")],
+        stdout=out_fh,
+        check=True,
+    )
 results["disk_bytes"]["plain_last"] = plain_last.stat().st_size
 results["raw_last_lines"] = count_lines(plain_last)
 
@@ -984,29 +1037,16 @@ print("==> Computing parity and QUOTA-ALIGN graph diagnostics", flush=True)
 qbed_ranks = load_bed_ranks(DATA_DIR / "gmax.bed")
 sbed_ranks = load_bed_ranks(DATA_DIR / "mtru.bed")
 
-# Raw .last parity
-synten_last_sha = sha256_file(plain_last)
-jcvi_last_sha = sha256_file(jcvi_live_dir / "gmax.mtru.last")
-results["parity"]["raw_last"] = {
-    "synten_lines": count_lines(plain_last),
-    "jcvi_lines": count_lines(jcvi_live_dir / "gmax.mtru.last"),
-    "exact_bytes": synten_last_sha == jcvi_last_sha,
-    "synten_sha256": synten_last_sha,
-    "jcvi_sha256": jcvi_last_sha,
-}
+# Raw .last parity (verbatim + header-stripped data lines)
+results["parity"]["raw_last"] = compare_raw_last_data(
+    plain_last, jcvi_live_dir / "gmax.mtru.last"
+)
 
-# .filtered parity
-synten_filt_sha = sha256_file(cargo_compat_dir / "gmax.mtru.last.filtered")
-jcvi_filt_sha = sha256_file(jcvi_live_dir / "gmax.mtru.last.filtered")
-results["parity"]["filtered"] = {
-    "synten_lines": count_lines(cargo_compat_dir / "gmax.mtru.last.filtered"),
-    "jcvi_lines": count_lines(jcvi_live_dir / "gmax.mtru.last.filtered"),
-    "exact_bytes": synten_filt_sha == jcvi_filt_sha,
-    "exact_set": (
-        set((cargo_compat_dir / "gmax.mtru.last.filtered").read_text().splitlines())
-        == set((jcvi_live_dir / "gmax.mtru.last.filtered").read_text().splitlines())
-    ),
-}
+# .filtered parity (exact + IEEE-754 subnormal E-value formatting vs real diffs)
+results["parity"]["filtered"] = classify_filtered_diffs(
+    cargo_compat_dir / "gmax.mtru.last.filtered",
+    jcvi_live_dir / "gmax.mtru.last.filtered",
+)
 
 # Anchors & lifted anchors parity (synten compat & canonical vs JCVI)
 results["parity"]["anchors_compat_vs_jcvi"] = compare_anchors(
@@ -1074,6 +1114,113 @@ results["parity"]["full_ortholog_canon_vs_jcvi"] = compare_orthologs(
     cargo_full_canon_dir / "gmax.mtru.ortholog",
     jcvi_full_dir / "gmax.mtru.ortholog",
 )
+
+# Post-quota parity: feed JCVI's exact 1x1.anchors into synten liftover -> mcscan -> cscore
+# to verify 1x1.blocks and rbh byte-exact parity independent of tied 1:1 quota optima.
+post_quota_dir = WORK_DIR / "post-quota-from-jcvi-1x1"
+shutil.rmtree(post_quota_dir, ignore_errors=True)
+link_inputs(post_quota_dir)
+(post_quota_dir / "gmax.mtru.last").symlink_to(plain_last)
+(post_quota_dir / "gmax.mtru.1x1.anchors").symlink_to(
+    jcvi_full_dir / "gmax.mtru.1x1.anchors"
+)
+
+run_timed(
+    "post_quota_synten_liftover",
+    [
+        str(SYNTEN_BIN),
+        "liftover",
+        "gmax.mtru.last",
+        "gmax.mtru.1x1.anchors",
+        "--qbed",
+        "gmax.bed",
+        "--sbed",
+        "mtru.bed",
+        "--dist",
+        "20",
+        "-o",
+        "gmax.mtru.1x1.lifted.anchors",
+    ],
+    cwd=post_quota_dir,
+    env=env_no_last(),
+)
+run_timed(
+    "post_quota_synten_mcscan_ab",
+    [
+        str(SYNTEN_BIN),
+        "mcscan",
+        "gmax.bed",
+        "gmax.mtru.1x1.lifted.anchors",
+        "--iter",
+        "1",
+        "-o",
+        "gmax.mtru.1x1.blocks",
+    ],
+    cwd=post_quota_dir,
+    env=env_no_last(),
+)
+run_timed(
+    "post_quota_synten_cscore_rbh",
+    [
+        str(SYNTEN_BIN),
+        "cscore",
+        "gmax.mtru.last",
+        "--cutoff",
+        "0.99",
+        "-o",
+        "gmax.mtru.rbh",
+    ],
+    cwd=post_quota_dir,
+    env=env_no_last(),
+)
+
+post_quota_parity: dict[str, Any] = {
+    "lifted_1x1_anchors": compare_anchors(
+        post_quota_dir / "gmax.mtru.1x1.lifted.anchors",
+        jcvi_full_dir / "gmax.mtru.1x1.lifted.anchors",
+    ),
+    "blocks_1x1_ab": {
+        "synten_lines": count_lines(post_quota_dir / "gmax.mtru.1x1.blocks"),
+        "jcvi_lines": count_lines(jcvi_full_dir / "gmax.mtru.1x1.blocks"),
+        "exact_bytes": sha256_file(post_quota_dir / "gmax.mtru.1x1.blocks")
+        == sha256_file(jcvi_full_dir / "gmax.mtru.1x1.blocks"),
+        "synten_sha256": sha256_file(post_quota_dir / "gmax.mtru.1x1.blocks"),
+        "jcvi_sha256": sha256_file(jcvi_full_dir / "gmax.mtru.1x1.blocks"),
+    },
+    "rbh": {
+        **compare_orthologs(
+            post_quota_dir / "gmax.mtru.rbh",
+            jcvi_full_dir / "gmax.mtru.rbh",
+        ),
+        "synten_sha256": sha256_file(post_quota_dir / "gmax.mtru.rbh"),
+        "jcvi_sha256": sha256_file(jcvi_full_dir / "gmax.mtru.rbh"),
+    },
+}
+if (jcvi_full_dir / "mtru.gmax.1x1.blocks").is_file():
+    run_timed(
+        "post_quota_synten_mcscan_ba",
+        [
+            str(SYNTEN_BIN),
+            "mcscan",
+            "mtru.bed",
+            "gmax.mtru.1x1.lifted.anchors",
+            "--iter",
+            "1",
+            "-o",
+            "mtru.gmax.1x1.blocks",
+        ],
+        cwd=post_quota_dir,
+        env=env_no_last(),
+    )
+    post_quota_parity["blocks_1x1_ba"] = {
+        "synten_lines": count_lines(post_quota_dir / "mtru.gmax.1x1.blocks"),
+        "jcvi_lines": count_lines(jcvi_full_dir / "mtru.gmax.1x1.blocks"),
+        "exact_bytes": sha256_file(post_quota_dir / "mtru.gmax.1x1.blocks")
+        == sha256_file(jcvi_full_dir / "mtru.gmax.1x1.blocks"),
+        "synten_sha256": sha256_file(post_quota_dir / "mtru.gmax.1x1.blocks"),
+        "jcvi_sha256": sha256_file(jcvi_full_dir / "mtru.gmax.1x1.blocks"),
+    }
+results["parity"]["post_quota_from_jcvi_1x1"] = post_quota_parity
 
 OUT_JSON.parent.mkdir(parents=True, exist_ok=True)
 OUT_JSON.write_text(json.dumps(results, indent=2) + "\n", encoding="utf-8")

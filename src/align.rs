@@ -505,16 +505,16 @@ fn find_sibling_binaries(current_exe: Option<&Path>) -> Option<(PathBuf, PathBuf
     let lastal_name = binary_filename("lastal");
 
     let mut dirs_to_check: Vec<PathBuf> = Vec::with_capacity(2);
-    if let Some(parent) = exe.parent() {
-        if !parent.as_os_str().is_empty() {
-            dirs_to_check.push(parent.to_path_buf());
-        }
-    }
     if let Ok(canon) = fs::canonicalize(exe) {
         if let Some(parent) = canon.parent() {
-            if !parent.as_os_str().is_empty() && !dirs_to_check.iter().any(|d| d == parent) {
+            if !parent.as_os_str().is_empty() {
                 dirs_to_check.push(parent.to_path_buf());
             }
+        }
+    }
+    if let Some(parent) = exe.parent() {
+        if !parent.as_os_str().is_empty() && !dirs_to_check.iter().any(|d| d == parent) {
+            dirs_to_check.push(parent.to_path_buf());
         }
     }
 
@@ -1475,6 +1475,41 @@ mod tests {
             "expected user-scoped temp fallback name, got: {name}"
         );
         assert_eq!(resolved.parent(), Some(tmp.as_path()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn find_sibling_binaries_prefers_canonical_target_parent_over_symlink_dir() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let target_dir = dir.path().join("target_bin");
+        let link_dir = dir.path().join("link_bin");
+        fs::create_dir_all(&target_dir).unwrap();
+        fs::create_dir_all(&link_dir).unwrap();
+
+        let make_exec = |p: &Path| {
+            fs::write(p, "#!/bin/sh\nexit 0\n").unwrap();
+            let mut perms = fs::metadata(p).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(p, perms).unwrap();
+        };
+
+        let target_exe = target_dir.join("synten");
+        make_exec(&target_exe);
+        make_exec(&target_dir.join("lastdb"));
+        make_exec(&target_dir.join("lastal"));
+
+        let link_exe = link_dir.join("synten");
+        symlink(&target_exe, &link_exe).unwrap();
+        make_exec(&link_dir.join("lastdb"));
+        make_exec(&link_dir.join("lastal"));
+
+        let (found_db, found_al) =
+            find_sibling_binaries(Some(&link_exe)).expect("should find sibling binaries");
+        let canon_target = fs::canonicalize(&target_dir).unwrap();
+        assert_eq!(found_db, canon_target.join("lastdb"));
+        assert_eq!(found_al, canon_target.join("lastal"));
     }
 
     #[cfg(unix)]

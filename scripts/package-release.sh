@@ -25,6 +25,7 @@ Required options:
 
 Optional:
   --version <ver>        Release version (defaults to version in Cargo.toml)
+  --print-version        Print the default release version from Cargo.toml and exit 0
   --smoke-test           Run standalone + npm tarball smoke tests (version, offline, live LAST)
   -h, --help             Show this help message and exit
 EOF
@@ -231,6 +232,10 @@ while [[ $# -gt 0 ]]; do
       VERSION="$2"
       shift 2
       ;;
+    --print-version)
+      default_version_from_cargo
+      exit 0
+      ;;
     --smoke-test)
       SMOKE_TEST=1
       shift
@@ -258,6 +263,8 @@ fi
 PLATFORM_SLUG="$(target_to_platform_slug "$TARGET")"
 PLATFORM_PKG_NAME="synten-${PLATFORM_SLUG}"
 PLATFORM_TEMPLATE="${REPO_ROOT}/npm/platforms/${PLATFORM_SLUG}/package.json"
+PLATFORM_README="${REPO_ROOT}/npm/platforms/${PLATFORM_SLUG}/README.md"
+BUILD_LAST_SCRIPT="${REPO_ROOT}/scripts/build-last.sh"
 
 command -v tar >/dev/null 2>&1 || die "tar is required"
 command -v node >/dev/null 2>&1 || die "node is required"
@@ -269,12 +276,14 @@ require_exec "${LAST_DIR}/bin/lastdb" "lastdb"
 require_exec "${LAST_DIR}/bin/lastal" "lastal"
 require_file "${LAST_DIR}/COPYING.GPL-3.0" "COPYING.GPL-3.0"
 require_file "${LAST_DIR}/LAST_BUILD_INFO.txt" "LAST_BUILD_INFO.txt"
+require_file "$BUILD_LAST_SCRIPT" "scripts/build-last.sh"
 require_file "${REPO_ROOT}/LICENSE-MIT" "LICENSE-MIT"
 require_file "${REPO_ROOT}/LICENSE-APACHE" "LICENSE-APACHE"
 require_file "${REPO_ROOT}/NOTICE" "NOTICE"
 require_file "${REPO_ROOT}/LICENSES.md" "LICENSES.md"
 require_file "${REPO_ROOT}/README.md" "README.md"
 require_file "$PLATFORM_TEMPLATE" "platform package.json template"
+require_file "$PLATFORM_README" "platform README.md"
 require_file "${REPO_ROOT}/npm/synten/package.json" "npm/synten/package.json"
 require_exec "${REPO_ROOT}/npm/synten/bin/synten.js" "npm/synten/bin/synten.js"
 require_file "${REPO_ROOT}/npm/synten/lib/resolve.js" "npm/synten/lib/resolve.js"
@@ -304,6 +313,8 @@ cp "${LAST_DIR}/COPYING.GPL-3.0" "${STANDALONE_STAGE}/COPYING.GPL-3.0"
 cp "${REPO_ROOT}/NOTICE" "${STANDALONE_STAGE}/NOTICE"
 cp "${REPO_ROOT}/LICENSES.md" "${STANDALONE_STAGE}/LICENSES.md"
 cp "${LAST_DIR}/LAST_BUILD_INFO.txt" "${STANDALONE_STAGE}/LAST_BUILD_INFO.txt"
+cp "$BUILD_LAST_SCRIPT" "${STANDALONE_STAGE}/build-last.sh"
+chmod 0755 "${STANDALONE_STAGE}/build-last.sh"
 cp "${REPO_ROOT}/README.md" "${STANDALONE_STAGE}/README.md"
 
 STANDALONE_ARCHIVE="${OUT_DIR}/${ARCHIVE_ROOT}.tar.gz"
@@ -327,6 +338,9 @@ cp "${REPO_ROOT}/LICENSE-APACHE" "${NPM_PLATFORM_STAGE}/LICENSE-APACHE"
 cp "${LAST_DIR}/COPYING.GPL-3.0" "${NPM_PLATFORM_STAGE}/COPYING.GPL-3.0"
 cp "${REPO_ROOT}/NOTICE" "${NPM_PLATFORM_STAGE}/NOTICE"
 cp "${LAST_DIR}/LAST_BUILD_INFO.txt" "${NPM_PLATFORM_STAGE}/LAST_BUILD_INFO.txt"
+cp "$BUILD_LAST_SCRIPT" "${NPM_PLATFORM_STAGE}/build-last.sh"
+chmod 0755 "${NPM_PLATFORM_STAGE}/build-last.sh"
+cp "$PLATFORM_README" "${NPM_PLATFORM_STAGE}/README.md"
 
 node -e '
 const fs = require("node:fs");
@@ -383,6 +397,7 @@ verify_tarball_entries "$STANDALONE_ARCHIVE" \
   "${ARCHIVE_ROOT}/NOTICE" \
   "${ARCHIVE_ROOT}/LICENSES.md" \
   "${ARCHIVE_ROOT}/LAST_BUILD_INFO.txt" \
+  "${ARCHIVE_ROOT}/build-last.sh" \
   "${ARCHIVE_ROOT}/README.md"
 
 verify_tarball_entries "$PLATFORM_TGZ" \
@@ -394,7 +409,9 @@ verify_tarball_entries "$PLATFORM_TGZ" \
   "package/LICENSE-APACHE" \
   "package/COPYING.GPL-3.0" \
   "package/NOTICE" \
-  "package/LAST_BUILD_INFO.txt"
+  "package/LAST_BUILD_INFO.txt" \
+  "package/build-last.sh" \
+  "package/README.md"
 
 verify_tarball_entries "$MAIN_TGZ" \
   "package/package.json" \

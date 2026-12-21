@@ -28,6 +28,11 @@ function stageMockRepo(baseDir) {
   fs.mkdirSync(path.join(repo, "scripts"), { recursive: true });
   fs.copyFileSync(PACKAGE_SCRIPT, path.join(repo, "scripts", "package-release.sh"));
   fs.chmodSync(path.join(repo, "scripts", "package-release.sh"), 0o755);
+  fs.copyFileSync(
+    path.join(REPO_ROOT, "scripts", "build-last.sh"),
+    path.join(repo, "scripts", "build-last.sh"),
+  );
+  fs.chmodSync(path.join(repo, "scripts", "build-last.sh"), 0o755);
 
   fs.cpSync(path.join(REPO_ROOT, "npm"), path.join(repo, "npm"), {
     recursive: true,
@@ -111,11 +116,31 @@ function currentTargetTriple() {
   return map[key] || null;
 }
 
+function listTarEntries(archivePath) {
+  const res = spawnSync("tar", ["-tzf", archivePath], { encoding: "utf8" });
+  assert.equal(res.status, 0, res.stderr);
+  return res.stdout
+    .split(/\r?\n/)
+    .map((line) => line.replace(/^\.\//, "").trim())
+    .filter(Boolean);
+}
+
 test("package-release.sh --help prints usage and exits 0", () => {
   const res = spawnSync(PACKAGE_SCRIPT, ["--help"], { encoding: "utf8" });
   assert.equal(res.status, 0, res.stderr);
   assert.match(res.stdout, /--target/);
   assert.match(res.stdout, /--smoke-test/);
+  assert.match(res.stdout, /--print-version/);
+});
+
+test("package-release.sh --print-version prints Cargo.toml package version", () => {
+  const cargoToml = fs.readFileSync(path.join(REPO_ROOT, "Cargo.toml"), "utf8");
+  const match = cargoToml.match(/^version\s*=\s*"([^"]+)"/m);
+  assert.ok(match, "expected version in Cargo.toml");
+
+  const res = spawnSync(PACKAGE_SCRIPT, ["--print-version"], { encoding: "utf8" });
+  assert.equal(res.status, 0, res.stderr);
+  assert.equal(res.stdout.trim(), match[1]);
 });
 
 test("package-release.sh fails fast when GPL-3.0 compliance files are missing", (t) => {
@@ -141,6 +166,75 @@ test("package-release.sh fails fast when GPL-3.0 compliance files are missing", 
   );
   assert.notEqual(res.status, 0);
   assert.match(res.stderr, /COPYING\.GPL-3\.0/);
+});
+
+test("package-release.sh fails fast when build-last.sh or platform README.md is missing", (t) => {
+  for (const scenario of [
+    {
+      name: "build-last.sh",
+      relPath: path.join("scripts", "build-last.sh"),
+      pattern: /build-last\.sh/,
+    },
+    {
+      name: "platform README.md",
+      relPath: path.join("npm", "platforms", "linux-x64", "README.md"),
+      pattern: /README\.md/,
+    },
+  ]) {
+    const dir = makeTempDir(t);
+    const { repo, lastDir, syntenBin } = stageMockRepo(dir);
+    const outDir = path.join(dir, "out");
+    const targetFile = path.join(repo, scenario.relPath);
+    if (fs.existsSync(targetFile)) {
+      fs.unlinkSync(targetFile);
+    }
+
+    const res = spawnSync(
+      path.join(repo, "scripts", "package-release.sh"),
+      [
+        "--target",
+        "x86_64-unknown-linux-gnu",
+        "--synten-bin",
+        syntenBin,
+        "--last-dir",
+        lastDir,
+        "--out-dir",
+        outDir,
+      ],
+      { encoding: "utf8" },
+    );
+    assert.notEqual(res.status, 0, `expected failure when ${scenario.name} is missing`);
+    assert.match(res.stderr, scenario.pattern);
+  }
+});
+
+test("package-release.sh compliance check fails if build-last.sh is omitted from npm platform files", (t) => {
+  const dir = makeTempDir(t);
+  const { repo, lastDir, syntenBin } = stageMockRepo(dir);
+  const outDir = path.join(dir, "out");
+  const pkgPath = path.join(repo, "npm", "platforms", "linux-x64", "package.json");
+  const pkg = JSON.parse(fs.readFileSync(pkgPath, "utf8"));
+  pkg.files = pkg.files.filter((entry) => entry !== "build-last.sh");
+  fs.writeFileSync(pkgPath, JSON.stringify(pkg, null, 2) + "\n");
+
+  const res = spawnSync(
+    path.join(repo, "scripts", "package-release.sh"),
+    [
+      "--target",
+      "x86_64-unknown-linux-gnu",
+      "--synten-bin",
+      syntenBin,
+      "--last-dir",
+      lastDir,
+      "--out-dir",
+      outDir,
+      "--version",
+      "0.1.0",
+    ],
+    { encoding: "utf8" },
+  );
+  assert.notEqual(res.status, 0, "expected compliance failure when build-last.sh omitted");
+  assert.match(res.stderr, /COMPLIANCE ERROR: missing 'package\/build-last\.sh'/);
 });
 
 test("package-release.sh assembles compliant archives, packs npm tarballs, and passes --smoke-test", (t) => {
@@ -180,10 +274,26 @@ test("package-release.sh assembles compliant archives, packs npm tarballs, and p
   const slug = `${process.platform}-${process.arch}`;
   const standaloneArchive = path.join(outDir, `synten-0.1.0-${target}.tar.gz`);
   const standaloneShaPath = `${standaloneArchive}.sha256`;
+  const platformArchive = path.join(outDir, `synten-${slug}-0.1.0.tgz`);
   assert.ok(fs.existsSync(standaloneArchive));
   assert.ok(fs.existsSync(standaloneShaPath));
-  assert.ok(fs.existsSync(path.join(outDir, `synten-${slug}-0.1.0.tgz`)));
+  assert.ok(fs.existsSync(platformArchive));
   assert.ok(fs.existsSync(path.join(outDir, "synten-0.1.0.tgz")));
+
+  const standaloneEntries = listTarEntries(standaloneArchive);
+  assert.ok(
+    standaloneEntries.includes(`synten-0.1.0-${target}/build-last.sh`),
+    "standalone archive must include build-last.sh",
+  );
+  const platformEntries = listTarEntries(platformArchive);
+  assert.ok(
+    platformEntries.includes("package/build-last.sh"),
+    "npm platform tarball must include package/build-last.sh",
+  );
+  assert.ok(
+    platformEntries.includes("package/README.md"),
+    "npm platform tarball must include package/README.md",
+  );
 
   const expectedHash = crypto
     .createHash("sha256")

@@ -71,20 +71,22 @@ jobs:
 
       - name: Determine release version
         shell: bash
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
         run: |
           set -euo pipefail
-          if [[ -n "${{ inputs.version }}" ]]; then
-            ver="${{ inputs.version }}"
+          if [[ -n "${INPUT_VERSION}" ]]; then
+            ver="${INPUT_VERSION}"
           elif [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
             ver="${GITHUB_REF_NAME#v}"
           else
-            ver="$(awk '
-              /^\[package\]/ { in_pkg = 1; next }
-              /^\[/ { in_pkg = 0 }
-              in_pkg && /^version[[:space:]]*=/ { gsub(/^[^"]*"|".*$/, ""); print; exit }
-            ' Cargo.toml)"
+            ver="$(scripts/package-release.sh --print-version)"
           fi
-          echo "RELEASE_VERSION=${ver}" >> "$GITHUB_ENV"
+          if [[ ! "${ver}" =~ ^[0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z.-]+)?$ ]]; then
+            echo "ERROR: invalid release version '${ver}' (expected semver)" >&2
+            exit 1
+          fi
+          printf 'RELEASE_VERSION=%s\n' "${ver}" >> "$GITHUB_ENV"
           echo "Resolved release version: ${ver}"
 
       - name: Run npm launcher tests
@@ -126,6 +128,8 @@ jobs:
             fi
             cp "${RUNNER_TEMP}/last-dist/last-1655-source.tar.gz" dist/last-1655-source.tar.gz
             cp "${RUNNER_TEMP}/last-dist/last-1655-source.tar.gz.sha256" dist/last-1655-source.tar.gz.sha256
+            cp scripts/build-last.sh dist/build-last.sh
+            chmod 0755 dist/build-last.sh
           else
             # Keep a single copy of the arch-independent launcher tarball from the primary leg
             rm -f "dist/synten-${RELEASE_VERSION}.tgz"
@@ -167,9 +171,10 @@ jobs:
             sha256sum -c "$sha_file"
           done
 
-          # Verify GPLv3 §6(d) corresponding source archive and sidecar checksum are present
+          # Verify GPLv3 §6(d) corresponding source archive, sidecar checksum, and build script are present
           test -s last-1655-source.tar.gz
           test -s last-1655-source.tar.gz.sha256
+          test -s build-last.sh
           sha256sum -c last-1655-source.tar.gz.sha256
 
           # Verify all 4 target archives, 4 npm platform packages, and 1 npm launcher tarball
@@ -186,7 +191,7 @@ jobs:
           ls synten-[0-9]*.tgz >/dev/null
 
           # Generate deterministic aggregated SHA256SUMS.txt
-          LC_ALL=C sh -c 'sha256sum *.tar.gz *.tgz > SHA256SUMS.txt'
+          LC_ALL=C sh -c 'sha256sum *.tar.gz *.tgz build-last.sh > SHA256SUMS.txt'
           cat SHA256SUMS.txt
           sha256sum -c SHA256SUMS.txt
 

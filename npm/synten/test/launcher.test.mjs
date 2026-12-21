@@ -403,11 +403,22 @@ test("npm launcher and platform package manifests stay aligned and GPL-compliant
       "COPYING.GPL-3.0",
       "NOTICE",
       "LAST_BUILD_INFO.txt",
+      "build-last.sh",
+      "README.md",
     ]) {
       assert.ok(
         platPkg.files.includes(requiredFile),
         `${pkgName} files must include ${requiredFile}`,
       );
     }
+
+    const platReadme = fs.readFileSync(
+      path.resolve(__dirname, "..", "..", "platforms", slug, "README.md"),
+      "utf8",
+    );
+    assert.match(platReadme, /MIT OR Apache-2\.0/);
+    assert.match(platReadme, /GPL-3\.0-or-later/);
+    assert.match(platReadme, /last-1655-source\.tar\.gz/);
+    assert.match(platReadme, /build-last\.sh/);
   }
 });

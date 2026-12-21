@@ -25,6 +25,8 @@
     "LICENSE-APACHE",
     "COPYING.GPL-3.0",
     "NOTICE",
-    "LAST_BUILD_INFO.txt"
+    "LAST_BUILD_INFO.txt",
+    "build-last.sh",
+    "README.md"
   ]
 }
