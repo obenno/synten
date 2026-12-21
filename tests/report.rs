@@ -8,8 +8,9 @@ use common::{bed_from_lines, copy_fixture_files, fixtures_dir, synten_cmd};
 use synten::io::{Anchor, AnchorScore, BedIndex, BedParseOptions, SyntenyBlock, read_anchors};
 use synten::report::{
     Orientation, ReportError, ScreenConfig, SimpleConfig, build_simple_blocks, compute_depth,
-    format_depth_report, format_summary_report, parse_ids_file, screen_blocks, screen_to_file,
-    simple_to_file, summarize_anchors_file, summarize_blocks, write_depth_file, write_simple,
+    default_simple_path, format_depth_report, format_summary_report, parse_ids_file, screen_blocks,
+    screen_to_file, simple_to_file, summarize_anchors_file, summarize_blocks, write_depth_file,
+    write_depth_result, write_simple,
 };
 use tempfile::TempDir;
 
@@ -510,26 +511,26 @@ fn depth_cross_small_sums_to_bed_len_computes_peak_and_writes_depthfile() {
 
     let depth = compute_depth(&blocks, &qbed, &sbed, false).expect("compute_depth");
 
-    // Query A (41 genes): {0: 14, 1: 10, 2: 17}, peak = 2.
+    // Query A (41 genes): half-open [min, max) -> {0: 17, 1: 8, 2: 16}, peak = 2.
     assert_eq!(depth.query.total_genes, qbed.len());
     assert_eq!(depth.query.depth_counts.values().sum::<usize>(), qbed.len());
     assert_eq!(
         depth.query.depth_counts,
-        BTreeMap::from([(0, 14), (1, 10), (2, 17)])
+        BTreeMap::from([(0, 17), (1, 8), (2, 16)])
     );
     assert_eq!(depth.query.peak_depth, 2);
 
-    // Subject B (51 genes): {0: 9, 1: 35, 2: 7}, peak = 2.
+    // Subject B (51 genes): half-open [min, max) -> {0: 12, 1: 33, 2: 6}, peak = 2.
     let subject = depth.subject.as_ref().expect("subject depth on cross");
     assert_eq!(subject.total_genes, sbed.len());
     assert_eq!(subject.depth_counts.values().sum::<usize>(), sbed.len());
     assert_eq!(
         subject.depth_counts,
-        BTreeMap::from([(0, 9), (1, 35), (2, 7)])
+        BTreeMap::from([(0, 12), (1, 33), (2, 6)])
     );
     assert_eq!(subject.peak_depth, 2);
 
-    // --depthfile emits `<gene_id>\t<depth>\n` in natural-sorted BED order.
+    // Single-genome helper emits `<gene_id>\t<depth>\n` in natural-sorted BED order.
     let dir = TempDir::new().expect("tempdir");
     let depthfile = dir.path().join("A.depth");
     write_depth_file(&depthfile, &qbed, &depth.query).expect("write_depth_file");
@@ -540,11 +541,31 @@ fn depth_cross_small_sums_to_bed_len_computes_peak_and_writes_depthfile() {
         .collect();
     assert_eq!(lines.len(), qbed.len());
     assert_eq!(lines[0], "A1g01\t2");
-    assert_eq!(lines[16], "A1g17\t2");
+    assert_eq!(lines[15], "A1g16\t2");
+    // Half-open [0, 16) excludes max_rank gene A1g17 (rank 16), matching JCVI range_depth.
+    assert_eq!(lines[16], "A1g17\t0");
     assert_eq!(lines[17], "A1g18\t0");
     assert_eq!(lines[25], "A2g01\t1");
+    assert_eq!(lines[28], "A2g04\t1");
+    assert_eq!(lines[29], "A2g05\t0");
     assert_eq!(lines[35], "A10g01\t1");
+    assert_eq!(lines[39], "A10g05\t0");
     assert_eq!(lines[40], "A10g06\t0");
+
+    // Full DepthResult writer emits query followed by subject (matching JCVI --depthfile).
+    let both_depthfile = dir.path().join("A.B.depth");
+    write_depth_result(&both_depthfile, &depth, &qbed, &sbed).expect("write_depth_result");
+    let both_lines: Vec<String> = fs::read_to_string(&both_depthfile)
+        .expect("read A.B.depth")
+        .lines()
+        .map(str::to_string)
+        .collect();
+    assert_eq!(both_lines.len(), qbed.len() + sbed.len());
+    assert_eq!(both_lines[0], "A1g01\t2");
+    assert_eq!(both_lines[qbed.len()], "B1g01\t1");
+    assert_eq!(both_lines[qbed.len() + 36], "B2g12\t2");
+    assert_eq!(both_lines[qbed.len() + 42], "B2g18\t1");
+    assert_eq!(both_lines[qbed.len() + 44], "B2g20\t0");
 
     let report_text = format_depth_report(&depth, "A", Some("B"));
     assert!(report_text.contains("Depth 0:"));
@@ -564,12 +585,16 @@ fn depth_self_unions_query_and_subject_intervals_on_single_genome() {
     assert_eq!(depth.query.depth_counts.values().sum::<usize>(), 370);
     assert_eq!(
         depth.query.depth_counts,
-        BTreeMap::from([(0, 319), (1, 46), (2, 5)])
+        BTreeMap::from([(0, 322), (1, 44), (2, 4)])
     );
     assert_eq!(depth.query.peak_depth, 1);
-    // Spot-check overlapping self region S1g010..S1g014 (depth 2) and subject-only S1g320 (depth 1).
+    // Spot-check overlapping self region [10, 14) (depth 2), excluded endpoint 14 (depth 1),
+    // and subject-only S1g320 (depth 1) / S1g350 (depth 1).
     assert_eq!(depth.query.per_gene_depths[10], 2);
+    assert_eq!(depth.query.per_gene_depths[13], 2);
+    assert_eq!(depth.query.per_gene_depths[14], 1);
     assert_eq!(depth.query.per_gene_depths[320], 1);
+    assert_eq!(depth.query.per_gene_depths[324], 0);
     assert_eq!(depth.query.per_gene_depths[350], 1);
     assert_eq!(depth.query.per_gene_depths[0], 0);
 }
@@ -587,18 +612,7 @@ fn depth_exact_0_9_peak_boundary_and_empty_blocks() {
     assert_eq!(d_empty.query.depth_counts, BTreeMap::from([(0, 10)]));
     assert_eq!(d_empty.query.peak_depth, 0);
 
-    // 2) 1 gene at depth 1, 9 genes at depth 0 -> exact 9/10 == 0.9 at depth 0 -> peak 0.
-    let one_gene_block = SyntenyBlock::new(vec![Anchor {
-        query: "G00".to_string(),
-        subject: "G00".to_string(),
-        score: AnchorScore::scanned(100),
-    }]);
-    let d_peak0 =
-        compute_depth(std::slice::from_ref(&one_gene_block), &bed, &bed, false).expect("peak0");
-    assert_eq!(d_peak0.query.depth_counts, BTreeMap::from([(0, 9), (1, 1)]));
-    assert_eq!(d_peak0.query.peak_depth, 0);
-
-    // 3) 8 genes at depth 0, 1 gene at depth 1 (cum=9/10 == 0.9 exact), 1 gene at depth 2 -> peak 1.
+    // 2) Half-open [0, 1) covers 1 gene at depth 1, 9 genes at depth 0 -> exact 9/10 == 0.9 -> peak 0.
     let two_gene_block = SyntenyBlock::new(vec![
         Anchor {
             query: "G00".to_string(),
@@ -611,8 +625,26 @@ fn depth_exact_0_9_peak_boundary_and_empty_blocks() {
             score: AnchorScore::scanned(100),
         },
     ]);
+    let d_peak0 =
+        compute_depth(std::slice::from_ref(&two_gene_block), &bed, &bed, false).expect("peak0");
+    assert_eq!(d_peak0.query.depth_counts, BTreeMap::from([(0, 9), (1, 1)]));
+    assert_eq!(d_peak0.query.peak_depth, 0);
+
+    // 3) [0, 1) + [0, 2) -> 8 at depth 0, 1 at depth 1 (cum=9/10 == 0.9 exact), 1 at depth 2 -> peak 1.
+    let three_gene_block = SyntenyBlock::new(vec![
+        Anchor {
+            query: "G00".to_string(),
+            subject: "G00".to_string(),
+            score: AnchorScore::scanned(100),
+        },
+        Anchor {
+            query: "G02".to_string(),
+            subject: "G02".to_string(),
+            score: AnchorScore::scanned(100),
+        },
+    ]);
     let d_peak1 =
-        compute_depth(&[one_gene_block, two_gene_block], &bed, &bed, false).expect("peak1");
+        compute_depth(&[two_gene_block, three_gene_block], &bed, &bed, false).expect("peak1");
     assert_eq!(
         d_peak1.query.depth_counts,
         BTreeMap::from([(0, 8), (1, 1), (2, 1)])
@@ -828,6 +860,46 @@ fn cli_screen_nested_and_flat_aliases_filters_simple_and_validation() {
     assert_eq!(companion_simple.lines().count(), 3);
     assert!(!companion_simple.starts_with("StartGeneA"));
 
+    // 1b) Nested `synteny screen --simple` on a `.anchors.new` target emits `.anchors.simple`
+    // (matching JCVI `newanchorfile.rsplit(".", 1)[0] + ".simple"`).
+    let out_new = synten_cmd(dir.path())
+        .args([
+            "synteny",
+            "screen",
+            "A.B.anchors",
+            "A.B.anchors.new",
+            "--ids",
+            "A.B.1x1",
+            "--simple",
+        ])
+        .output()
+        .expect("run synteny screen .new");
+    assert!(
+        out_new.status.success(),
+        "synteny screen .new failed: {}",
+        String::from_utf8_lossy(&out_new.stderr)
+    );
+    assert!(
+        dir.path().join("A.B.anchors.simple").is_file(),
+        "expected A.B.anchors.simple alongside A.B.anchors.new"
+    );
+    assert!(
+        !dir.path().join("A.B.anchors.new.simple").exists(),
+        "must not emit A.B.anchors.new.simple"
+    );
+    assert_eq!(
+        fs::read_to_string(dir.path().join("A.B.anchors.simple")).expect("read .anchors.simple"),
+        companion_simple
+    );
+    assert_eq!(
+        default_simple_path("dir.v1/A.B.anchors.new.zst", None),
+        std::path::PathBuf::from("dir.v1/A.B.anchors.simple")
+    );
+    assert_eq!(
+        default_simple_path("dir.v1/noext", None),
+        std::path::PathBuf::from("dir.v1/noext.simple")
+    );
+
     // 2) Flat alias `screen` with --seqids, --seqpairs, --min-size, --min_span.
     let out = synten_cmd(dir.path())
         .args([
@@ -896,8 +968,10 @@ fn cli_depth_nested_and_flat_aliases_cross_self_and_depthfile() {
         .lines()
         .map(str::to_string)
         .collect();
-    assert_eq!(depth_lines.len(), 41);
+    // Cross-species --depthfile emits query (41) followed by subject (51), matching JCVI.
+    assert_eq!(depth_lines.len(), 41 + 51);
     assert_eq!(depth_lines[0], "A1g01\t2");
+    assert_eq!(depth_lines[41], "B1g01\t1");
 
     // Unspecified `--histogram` flag must be rejected with exit code 2.
     let out_hist = synten_cmd(dir.path())
@@ -1037,6 +1111,35 @@ fn write_depth_file_rejects_mismatched_bed_and_depth_lengths() {
     assert!(
         !out_path.exists(),
         "mismatched write_depth_file must not create output file"
+    );
+
+    // Subject length mismatch in write_depth_result must also fail before creating output file.
+    let valid_q = synten::report::GenomeDepth {
+        total_genes: 2,
+        depth_counts: BTreeMap::from([(0, 2)]),
+        peak_depth: 0,
+        per_gene_depths: vec![0, 0],
+    };
+    let bad_result = synten::report::DepthResult {
+        query: valid_q,
+        subject: Some(mismatched),
+    };
+    let out_both = dir.path().join("bad_both.depth");
+    let err_both = write_depth_result(&out_both, &bad_result, &bed, &bed)
+        .expect_err("subject length mismatch");
+    assert!(
+        matches!(
+            err_both,
+            ReportError::DepthLengthMismatch {
+                bed_len: 2,
+                depth_len: 1
+            }
+        ),
+        "unexpected error: {err_both:?}"
+    );
+    assert!(
+        !out_both.exists(),
+        "mismatched write_depth_result must not create output file"
     );
 }
 

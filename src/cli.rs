@@ -33,7 +33,7 @@ use crate::quota::{
 use crate::report::{
     ReportError, ScreenConfig, SimpleConfig, compute_depth, default_simple_path,
     format_depth_report, format_summary_report, parse_ids_file, screen_to_file, simple_to_file,
-    summarize_anchors_file, write_depth_file,
+    summarize_anchors_file, write_depth_result,
 };
 use crate::scan::{
     DEFAULT_DIST as SCAN_DEFAULT_DIST, DEFAULT_INTRABOUND, DEFAULT_MIN_SIZE, ScanConfig, ScanError,
@@ -1422,7 +1422,7 @@ fn run_depth(global: &GlobalOpts, args: &DepthArgs) -> Result<(), CliError> {
     if let Some(depthfile) = &args.depthfile {
         global.ensure_out_dir()?;
         let out_path = resolve_explicit_output(global.out_dir.as_deref(), depthfile);
-        write_depth_file(&out_path, &beds.qbed, &result.query)?;
+        write_depth_result(&out_path, &result, &beds.qbed, beds.sbed())?;
     }
 
     let qlabel = bed_genome_label(&beds.qbed_path);
