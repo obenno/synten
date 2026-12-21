@@ -17,6 +17,7 @@ scripts/bench/run-plant-benchmark.sh
 
 - **Mode:** CDS (`--dbtype nucl --cscore=0.7 --no_strip_names --no_dotplot`), `synten` vs JCVI `90e3811`.
 - **Pipeline covered:** `lastdb` → `lastal` (cold + cached index) → offline replay (`PATH=""`) → `blastfilter` → `scan` → `liftover` → `screen --minspan=30 --simple` → `depth --depthfile` → `quota 1:1` → all 7 `--full` outputs.
+- **Recorded report:** [`docs/benchmarks/arabidopsis-cds-parity.md`](../../docs/benchmarks/arabidopsis-cds-parity.md).
 
 ```bash
 scripts/bench/run-arabidopsis-parity.sh
