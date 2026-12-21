@@ -1405,7 +1405,7 @@ mod tests {
         let mut child = Command::new("/bin/sh")
             .args([
                 "-c",
-                "trap '' PIPE; printf 'A1\tB1\t99.0\t100\t1\t0\t1\t100\t1\t100\t1e-50\t200\n'; sleep 30",
+                "trap '' PIPE; printf 'A1\tB1\t99.0\t100\t1\t0\t1\t100\t1\t100\t1e-50\t200\n'; exec sleep 30",
             ])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
