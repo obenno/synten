@@ -1,0 +1,590 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+import {
+  PLATFORM_SLUGS,
+  checkNpmMonotonicity,
+  compareSemver,
+  parseReleaseRef,
+  parseSemver,
+  readCargoVersion,
+  verifyBinaryHeaderBuffer,
+  verifyCrateFileList,
+  verifyLinuxElfPortability,
+  verifyVersionSsot,
+} from "../../../scripts/release/release-lib.mjs";
+import { bumpRepoVersion } from "../../../scripts/bump-version.mjs";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const REPO_ROOT = path.resolve(__dirname, "..", "..", "..");
+const RELEASE_YML = path.join(REPO_ROOT, ".github", "workflows", "release.yml");
+const CI_YML = path.join(REPO_ROOT, ".github", "workflows", "ci.yml");
+const DOCS_YML = path.join(REPO_ROOT, ".github", "workflows", "docs.yml");
+const DEPENDABOT_YML = path.join(REPO_ROOT, ".github", "dependabot.yml");
+
+function makeTempDir(t) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "synten-rel-test-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  return dir;
+}
+
+function stageManifestRepo(dir) {
+  fs.copyFileSync(path.join(REPO_ROOT, "Cargo.toml"), path.join(dir, "Cargo.toml"));
+  fs.copyFileSync(path.join(REPO_ROOT, "Cargo.lock"), path.join(dir, "Cargo.lock"));
+  fs.mkdirSync(path.join(dir, "npm", "synten"), { recursive: true });
+  fs.copyFileSync(
+    path.join(REPO_ROOT, "npm", "synten", "package.json"),
+    path.join(dir, "npm", "synten", "package.json"),
+  );
+  for (const slug of PLATFORM_SLUGS) {
+    fs.mkdirSync(path.join(dir, "npm", "platforms", slug), { recursive: true });
+    fs.copyFileSync(
+      path.join(REPO_ROOT, "npm", "platforms", slug, "package.json"),
+      path.join(dir, "npm", "platforms", slug, "package.json"),
+    );
+  }
+  fs.mkdirSync(path.join(dir, "website"), { recursive: true });
+  fs.copyFileSync(
+    path.join(REPO_ROOT, "website", "package.json"),
+    path.join(dir, "website", "package.json"),
+  );
+}
+
+/**
+ * Extract top-level `jobs:` blocks as `{ jobName: jobText }` from a standard
+ * 2-space-indented GitHub Actions YAML file.
+ */
+function extractWorkflowJobs(yamlText) {
+  const lines = yamlText.split(/\r?\n/);
+  const jobsIdx = lines.findIndex((l) => l === "jobs:");
+  assert.notEqual(jobsIdx, -1, "workflow must define top-level jobs:");
+
+  const jobs = {};
+  let current = null;
+  for (let i = jobsIdx + 1; i < lines.length; i++) {
+    const line = lines[i];
+    if (/^[A-Za-z0-9_-]+:/.test(line)) break;
+    const jobMatch = /^  ([A-Za-z0-9_-]+):\s*$/.exec(line);
+    if (jobMatch) {
+      current = jobMatch[1];
+      jobs[current] = [];
+      continue;
+    }
+    if (current) {
+      jobs[current].push(line);
+    }
+  }
+  return Object.fromEntries(
+    Object.entries(jobs).map(([k, v]) => [k, v.join("\n")]),
+  );
+}
+
+/**
+ * Extract all `run:` block bodies from a workflow YAML file to verify zero
+ * raw `${{ ... }}` script-injection interpolations exist inside shell steps.
+ */
+function extractRunBodies(yamlText) {
+  const lines = yamlText.split(/\r?\n/);
+  const bodies = [];
+  for (let i = 0; i < lines.length; i++) {
+    const m = /^(\s*)(?:-\s*)?run:\s*(.*)$/.exec(lines[i]);
+    if (!m) continue;
+    const indent = m[1].length;
+    const rest = m[2].trim();
+    if (rest && !rest.startsWith("|") && !rest.startsWith(">")) {
+      bodies.push({ line: i + 1, body: rest });
+      continue;
+    }
+    const block = [];
+    for (let j = i + 1; j < lines.length; j++) {
+      const next = lines[j];
+      if (next.trim() === "") {
+        block.push("");
+        continue;
+      }
+      const nextIndent = next.match(/^(\s*)/)[1].length;
+      if (nextIndent <= indent) break;
+      block.push(next);
+      i = j;
+    }
+    bodies.push({ line: i + 1, body: block.join("\n") });
+  }
+  return bodies;
+}
+
+// ---------------------------------------------------------------------------
+// 1. Workflow YAML security & structural invariants
+// ---------------------------------------------------------------------------
+
+for (const [label, filePath] of [
+  ["release.yml", RELEASE_YML],
+  ["ci.yml", CI_YML],
+  ["docs.yml", DOCS_YML],
+]) {
+  test(`${label} enforces least-privilege permissions, SHA pinning, timeouts, and zero run-block injection`, () => {
+    const yaml = fs.readFileSync(filePath, "utf8");
+
+    // Top-level deny-by-default permissions
+    assert.match(yaml, /^permissions: \{\}\s*$/m, `${label} must set top-level permissions: {}`);
+
+    // Every third-party uses: must be pinned to a 40-char commit SHA with comment
+    const usesLines = yaml
+      .split(/\r?\n/)
+      .map((l, idx) => ({ line: idx + 1, text: l }))
+      .filter(({ text }) => /^\s*(?:-\s*)?uses:\s+/.test(text));
+    assert.ok(usesLines.length > 0, `${label} should use GitHub Actions`);
+    for (const { line, text } of usesLines) {
+      assert.match(
+        text,
+        /uses:\s+[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+@[0-9a-f]{40}\s+#\s+\S+/,
+        `${label}:${line} must pin action to 40-char SHA with version comment: ${text.trim()}`,
+      );
+    }
+
+    // Every actions/checkout must disable persist-credentials
+    const checkoutMatches = [...yaml.matchAll(/uses:\s+actions\/checkout@[0-9a-f]{40}[^\n]*\n([\s\S]*?)(?=\n\s*-\s|\n  [a-z]|$)/g)];
+    assert.ok(checkoutMatches.length > 0);
+    for (const match of checkoutMatches) {
+      assert.match(
+        match[1],
+        /persist-credentials:\s*false/,
+        `${label}: every actions/checkout step must set persist-credentials: false`,
+      );
+    }
+
+    // Every job must declare timeout-minutes and explicit permissions
+    const jobs = extractWorkflowJobs(yaml);
+    assert.ok(Object.keys(jobs).length > 0);
+    for (const [jobName, body] of Object.entries(jobs)) {
+      assert.match(body, /^\s+timeout-minutes:\s+\d+/m, `${label} job "${jobName}" missing timeout-minutes`);
+      assert.match(body, /^\s+permissions:/m, `${label} job "${jobName}" missing explicit permissions`);
+    }
+
+    // Zero raw `${{ ... }}` interpolation inside `run:` shell bodies
+    for (const { line, body } of extractRunBodies(yaml)) {
+      assert.equal(
+        body.includes("${{"),
+        false,
+        `${label}:${line} must pass expressions via env: instead of interpolating \${{ ... }} in run:`,
+      );
+    }
+  });
+}
+
+test("release.yml enforces split retry-safe job DAG, environment isolation, OIDC, SLSA, and ./ tarball prefix", () => {
+  const yaml = fs.readFileSync(RELEASE_YML, "utf8");
+  const jobs = extractWorkflowJobs(yaml);
+
+  assert.deepEqual(Object.keys(jobs), [
+    "prepare",
+    "build",
+    "stage",
+    "publish-npm",
+    "publish-release",
+  ]);
+
+  // Verify dependency DAG
+  assert.match(jobs.build, /needs:\s*\[prepare\]/);
+  assert.match(jobs.stage, /needs:\s*\[prepare,\s*build\]/);
+  assert.match(jobs["publish-npm"], /needs:\s*\[prepare,\s*stage\]/);
+  assert.match(jobs["publish-release"], /needs:\s*\[prepare,\s*stage,\s*publish-npm\]/);
+
+  // Protected environments ONLY on publish jobs (never on prepare/build/stage)
+  for (const nonPub of ["prepare", "build", "stage"]) {
+    assert.doesNotMatch(
+      jobs[nonPub],
+      /^\s+environment:/m,
+      `${nonPub} must not require a protected environment (breaks dry runs)`,
+    );
+  }
+  assert.match(jobs["publish-npm"], /name:\s*npm-publish/);
+  assert.match(jobs["publish-release"], /name:\s*release/);
+
+  // Build artifact hygiene + explicit ./ tarball dry-run path
+  assert.match(jobs.build, /compression-level:\s*0/);
+  assert.match(jobs.build, /if-no-files-found:\s*error/);
+  assert.match(jobs.build, /npm publish "\.\/dist\/\$\{plat_tgz\}"/);
+  assert.match(jobs.build, /npm publish "\.\/dist\/\$\{main_tgz\}"/);
+  assert.match(jobs.build, /verify-crate-clean/);
+  assert.match(jobs.build, /verify-binaries/);
+
+  // Stage SLSA attestation + draft-first release
+  assert.match(jobs.stage, /actions\/attest-build-provenance@[0-9a-f]{40}/);
+  assert.match(jobs.stage, /subject-checksums:\s*dist\/SHA256SUMS\.txt/);
+  assert.match(jobs.stage, /--draft/);
+
+  // Publish npm OIDC (id-token: write, Node 24, no ambient NODE_AUTH_TOKEN)
+  assert.match(jobs["publish-npm"], /id-token:\s*write/);
+  assert.match(jobs["publish-npm"], /node-version:\s*"24"/);
+  assert.doesNotMatch(jobs["publish-npm"], /NODE_AUTH_TOKEN:/);
+
+  // Publish release flips draft live with channel-aware --prerelease / --latest flags
+  assert.match(jobs["publish-release"], /gh release edit "\$\{TAG\}" --draft=false --prerelease --latest=false/);
+  assert.match(jobs["publish-release"], /gh release edit "\$\{TAG\}" --draft=false --prerelease=false --latest/);
+});
+
+test("ci.yml includes workflow_dispatch and Dependabot updates github-actions on dev", () => {
+  const ciYaml = fs.readFileSync(CI_YML, "utf8");
+  assert.match(ciYaml, /^\s+workflow_dispatch:/m);
+  assert.match(ciYaml, /bump-version\.mjs --check/);
+
+  const depYaml = fs.readFileSync(DEPENDABOT_YML, "utf8");
+  assert.match(depYaml, /package-ecosystem:\s*"github-actions"/);
+  assert.match(depYaml, /target-branch:\s*"dev"/);
+});
+
+test("Linux npm platform manifests declare libc: [glibc]", () => {
+  for (const slug of ["linux-x64", "linux-arm64"]) {
+    const pkg = JSON.parse(
+      fs.readFileSync(path.join(REPO_ROOT, "npm", "platforms", slug, "package.json"), "utf8"),
+    );
+    assert.deepEqual(pkg.libc, ["glibc"], `${slug} must restrict libc to glibc`);
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 2. Release ref & channel routing tests (happy + adversarial)
+// ---------------------------------------------------------------------------
+
+test("parseReleaseRef routes stable, rc, beta, and alpha tags deterministically", () => {
+  const stable = parseReleaseRef({
+    ref: "refs/tags/v0.2.0",
+    eventName: "push",
+  });
+  assert.equal(stable.version, "0.2.0");
+  assert.equal(stable.tag, "v0.2.0");
+  assert.equal(stable.channel, "stable");
+  assert.equal(stable.isPrerelease, false);
+  assert.equal(stable.makeLatest, true);
+  assert.equal(stable.npmTag, "latest");
+  assert.equal(stable.shouldPublish, true);
+  assert.equal(stable.shouldPublishNpm, true);
+
+  const rc = parseReleaseRef({
+    ref: "refs/tags/v0.2.0-rc.1",
+    eventName: "push",
+  });
+  assert.equal(rc.channel, "rc");
+  assert.equal(rc.isPrerelease, true);
+  assert.equal(rc.makeLatest, false);
+  assert.equal(rc.npmTag, "next");
+  assert.equal(rc.shouldPublish, true);
+
+  const beta = parseReleaseRef({
+    ref: "refs/tags/v0.2.0-beta.3",
+    eventName: "push",
+  });
+  assert.equal(beta.channel, "beta");
+  assert.equal(beta.npmTag, "beta");
+  assert.equal(beta.isPrerelease, true);
+  assert.equal(beta.makeLatest, false);
+
+  const alpha = parseReleaseRef({
+    ref: "refs/tags/v0.2.0-alpha.1",
+    eventName: "push",
+    inputSkipNpm: true,
+  });
+  assert.equal(alpha.channel, "alpha");
+  assert.equal(alpha.npmTag, "alpha");
+  assert.equal(alpha.shouldPublish, true);
+  assert.equal(alpha.shouldPublishNpm, false);
+});
+
+test("parseReleaseRef supports dry-run workflow_dispatch and rejects adversarial refs/inputs", () => {
+  const dry = parseReleaseRef({
+    ref: "refs/heads/dev",
+    eventName: "workflow_dispatch",
+    inputDryRun: true,
+    repoVersion: "0.1.0",
+  });
+  assert.equal(dry.version, "0.1.0");
+  assert.equal(dry.shouldPublish, false);
+  assert.equal(dry.shouldPublishNpm, false);
+  assert.equal(dry.enforceSsot, true);
+
+  // Case-sensitive tag rejection (GitHub Actions == is case-insensitive!)
+  assert.throws(
+    () => parseReleaseRef({ ref: "refs/tags/V0.2.0", eventName: "push" }),
+    /lowercase refs\/tags\/v/,
+  );
+
+  // Reject non-dry-run dispatch on branch refs
+  assert.throws(
+    () =>
+      parseReleaseRef({
+        ref: "refs/heads/main",
+        eventName: "workflow_dispatch",
+        inputDryRun: false,
+        repoVersion: "0.1.0",
+      }),
+    /Refusing non-dry-run release from non-tag ref/,
+  );
+
+  // Reject unsupported prerelease channels and malformed versions
+  for (const badTag of [
+    "refs/tags/v0.2.0-foo.1",
+    "refs/tags/v01.2.0",
+    "refs/tags/v0.2.0-rc.01",
+    "refs/tags/v0.2.0+build1",
+  ]) {
+    assert.throws(() => parseReleaseRef({ ref: badTag, eventName: "push" }));
+  }
+
+  // Reject conflicting inputVersion on tag dispatch
+  assert.throws(
+    () =>
+      parseReleaseRef({
+        ref: "refs/tags/v0.2.0",
+        eventName: "workflow_dispatch",
+        inputDryRun: true,
+        inputVersion: "0.3.0",
+      }),
+    /conflicts with tag/,
+  );
+});
+
+// ---------------------------------------------------------------------------
+// 3. Version SSOT & bump-version.mjs tests
+// ---------------------------------------------------------------------------
+
+test("repository currently satisfies Version SSOT and bump-version.mjs --check passes", () => {
+  const ver = readCargoVersion(path.join(REPO_ROOT, "Cargo.toml"));
+  parseSemver(ver);
+  assert.equal(verifyVersionSsot(REPO_ROOT, ver).ok, true);
+
+  const res = spawnSync(
+    process.execPath,
+    [path.join(REPO_ROOT, "scripts", "bump-version.mjs"), "--check"],
+    { encoding: "utf8" },
+  );
+  assert.equal(res.status, 0, res.stderr);
+  assert.match(res.stdout, /Version SSOT OK/);
+});
+
+test("bumpRepoVersion updates all tracked manifests in lockstep and detects drift", (t) => {
+  const dir = makeTempDir(t);
+  stageManifestRepo(dir);
+
+  // --dry-run does not mutate files
+  const dry = bumpRepoVersion(dir, "0.2.0-rc.1", { dryRun: true });
+  assert.equal(dry.changed.length, 8);
+  assert.equal(readCargoVersion(path.join(dir, "Cargo.toml")), readCargoVersion(path.join(REPO_ROOT, "Cargo.toml")));
+
+  // Real bump updates Cargo.toml, Cargo.lock, npm/synten, and all 4 platform packages
+  const applied = bumpRepoVersion(dir, "0.2.0-rc.1");
+  assert.equal(applied.version, "0.2.0-rc.1");
+  assert.equal(applied.channel, "rc");
+  assert.equal(verifyVersionSsot(dir, "0.2.0-rc.1").ok, true);
+
+  // Mutating a single optionalDependency breaks SSOT with clear diagnostics
+  const mainPath = path.join(dir, "npm", "synten", "package.json");
+  const mainPkg = JSON.parse(fs.readFileSync(mainPath, "utf8"));
+  mainPkg.optionalDependencies["synten-darwin-arm64"] = "0.1.0";
+  fs.writeFileSync(mainPath, JSON.stringify(mainPkg, null, 2) + "\n");
+  assert.throws(
+    () => verifyVersionSsot(dir, "0.2.0-rc.1"),
+    /optionalDependencies\.synten-darwin-arm64/,
+  );
+});
+
+// ---------------------------------------------------------------------------
+// 4. npm monotonicity & SemVer comparator tests
+// ---------------------------------------------------------------------------
+
+test("checkNpmMonotonicity allows new/newer versions and blocks duplicates or stable downgrades", () => {
+  assert.equal(compareSemver("0.2.0", "0.2.0-rc.1"), 1);
+  assert.equal(compareSemver("0.2.0-rc.2", "0.2.0-rc.10"), -1);
+
+  // Brand-new unpublished package
+  assert.equal(
+    checkNpmMonotonicity({
+      packageName: "synten",
+      version: "0.1.0",
+      channel: "stable",
+      publishedVersions: [],
+    }).ok,
+    true,
+  );
+
+  // Stable newer than existing stable & rc
+  assert.equal(
+    checkNpmMonotonicity({
+      packageName: "synten",
+      version: "0.2.0",
+      channel: "stable",
+      publishedVersions: ["0.1.0", "0.2.0-rc.1"],
+    }).ok,
+    true,
+  );
+
+  // Duplicate version rejected
+  assert.throws(
+    () =>
+      checkNpmMonotonicity({
+        packageName: "synten",
+        version: "0.1.0",
+        channel: "stable",
+        publishedVersions: ["0.1.0"],
+      }),
+    /already published/,
+  );
+
+  // Stable downgrade rejected
+  assert.throws(
+    () =>
+      checkNpmMonotonicity({
+        packageName: "synten",
+        version: "0.1.5",
+        channel: "stable",
+        publishedVersions: ["0.1.0", "0.2.0"],
+      }),
+    /strictly newer than published stable "0\.2\.0"/,
+  );
+});
+
+// ---------------------------------------------------------------------------
+// 5. Binary header & Linux ELF portability validator tests
+// ---------------------------------------------------------------------------
+
+function makeValidElfHeader(machine) {
+  const buf = Buffer.alloc(64, 0);
+  buf[0] = 0x7f;
+  buf[1] = 0x45; // E
+  buf[2] = 0x4c; // L
+  buf[3] = 0x46; // F
+  buf[4] = 2; // 64-bit
+  buf[5] = 1; // little-endian
+  buf.writeUInt16LE(machine, 18);
+  return buf;
+}
+
+function makeValidMachoHeader(cputype, filetype = 2) {
+  const buf = Buffer.alloc(64, 0);
+  buf.writeUInt32LE(0xfeedfacf, 0); // MH_MAGIC_64
+  buf.writeUInt32LE(cputype, 4);
+  buf.writeUInt32LE(filetype, 12);
+  return buf;
+}
+
+test("verifyBinaryHeaderBuffer accepts exact ELF/Mach-O headers and rejects mutated CPU architectures", () => {
+  // Valid headers accepted
+  assert.equal(
+    verifyBinaryHeaderBuffer(makeValidElfHeader(62), "x86_64-unknown-linux-gnu").machine,
+    62,
+  );
+  assert.equal(
+    verifyBinaryHeaderBuffer(makeValidElfHeader(183), "aarch64-unknown-linux-gnu").machine,
+    183,
+  );
+  assert.equal(
+    verifyBinaryHeaderBuffer(makeValidMachoHeader(0x01000007), "x86_64-apple-darwin").cputype,
+    0x01000007,
+  );
+  assert.equal(
+    verifyBinaryHeaderBuffer(makeValidMachoHeader(0x0100000c), "aarch64-apple-darwin").cputype,
+    0x0100000c,
+  );
+
+  // Mutate ONLY CPU field on an otherwise valid header -> must reject!
+  assert.throws(
+    () => verifyBinaryHeaderBuffer(makeValidElfHeader(183), "x86_64-unknown-linux-gnu"),
+    /e_machine mismatch/,
+  );
+  assert.throws(
+    () => verifyBinaryHeaderBuffer(makeValidElfHeader(62), "aarch64-unknown-linux-gnu"),
+    /e_machine mismatch/,
+  );
+  assert.throws(
+    () => verifyBinaryHeaderBuffer(makeValidMachoHeader(0x0100000c), "x86_64-apple-darwin"),
+    /cputype mismatch/,
+  );
+  assert.throws(
+    () => verifyBinaryHeaderBuffer(makeValidMachoHeader(0x01000007), "aarch64-apple-darwin"),
+    /cputype mismatch/,
+  );
+
+  // Reject dylib instead of MH_EXECUTE
+  assert.throws(
+    () => verifyBinaryHeaderBuffer(makeValidMachoHeader(0x0100000c, 6), "aarch64-apple-darwin"),
+    /MH_EXECUTE/,
+  );
+});
+
+test("verifyLinuxElfPortability enforces glibc floor and rejects RPATH/RUNPATH/GLIBC_PRIVATE", () => {
+  const cleanReadelf = `
+Dynamic section at offset 0x1000 contains 5 entries:
+  0x0000000000000001 (NEEDED)             Shared library: [libc.so.6]
+  0x0000000000000001 (NEEDED)             Shared library: [libm.so.6]
+
+Version needs section '.gnu.version_r' contains 1 entry:
+  0x0010:   Name: GLIBC_2.2.5  Flags: none  Version: 2
+  0x0020:   Name: GLIBC_2.17   Flags: none  Version: 3
+  0x0030:   Name: GLIBC_2.34   Flags: none  Version: 4
+`;
+  const ok = verifyLinuxElfPortability(cleanReadelf, "2.35", "bin/synten");
+  assert.equal(ok.maxFound, "2.34");
+
+  assert.throws(
+    () =>
+      verifyLinuxElfPortability(
+        `${cleanReadelf}\n  0x0040:   Name: GLIBC_2.39   Flags: none  Version: 5\n`,
+        "2.35",
+      ),
+    /GLIBC 2\.39 exceeding max floor 2\.35/,
+  );
+
+  assert.throws(
+    () =>
+      verifyLinuxElfPortability(
+        `${cleanReadelf}\n  0x000000000000001d (RUNPATH) Library runpath: [/home/dev/.pixi/lib]\n`,
+        "2.35",
+      ),
+    /RPATH\/RUNPATH/,
+  );
+
+  assert.throws(
+    () =>
+      verifyLinuxElfPortability(
+        `${cleanReadelf}\n  0x0040:   Name: GLIBC_PRIVATE Flags: none Version: 6\n`,
+        "2.35",
+      ),
+    /GLIBC_PRIVATE/,
+  );
+
+  // Fail-closed when no GLIBC_* symbols appear
+  assert.throws(
+    () => verifyLinuxElfPortability("Dynamic section: (NEEDED) [libc.so.6]\n", "2.35"),
+    /no GLIBC_\* version symbols/,
+  );
+});
+
+// ---------------------------------------------------------------------------
+// 6. Zero-GPL Cargo crate compliance check
+// ---------------------------------------------------------------------------
+
+test("verifyCrateFileList accepts pure-Rust crate inventory and blocks GPL/bundle files", () => {
+  const ok = verifyCrateFileList(
+    "Cargo.toml\nLICENSE-MIT\nLICENSE-APACHE\nNOTICE\nREADME.md\nsrc/main.rs\nsrc/lib.rs\n",
+  );
+  assert.equal(ok.ok, true);
+  assert.equal(ok.count, 7);
+
+  for (const bad of [
+    "COPYING.GPL-3.0",
+    "bin/lastdb",
+    "bin/lastal",
+    "npm/synten/package.json",
+    "scripts/build-last.sh",
+    "last-1655-source.tar.gz",
+  ]) {
+    assert.throws(
+      () => verifyCrateFileList(`Cargo.toml\nsrc/main.rs\n${bad}\n`),
+      /forbidden\/non-crate files/,
+    );
+  }
+});

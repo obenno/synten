@@ -1,0 +1,42 @@
+---
+title: synten
+description: Native Rust reimplementation of JCVI's MCscan (jcvi.compara) comparative-genomics synteny module with upstream LAST.
+template: splash
+hero:
+  tagline: Native Rust reimplementation of JCVI's MCscan (jcvi.compara) synteny module — byte-exact parity, streaming zstd/gzip I/O, and zero Python runtime.
+  actions:
+    - text: Get started
+      link: /synten/getting-started/overview/
+      icon: right-arrow
+    - text: Quickstart
+      link: /synten/getting-started/quickstart/
+      variant: secondary
+    - text: Benchmarks & Parity
+      link: /synten/guides/benchmarks-and-parity/
+      variant: minimal
+---
+
+import { Card, CardGrid } from "@astrojs/starlight/components";
+
+## Why synten
+
+`synten` is a native Rust reimplementation of the Python `jcvi.compara` (MCscan) synteny module, published as a standalone CLI via **GitHub Releases** and via **npm** (`npx synten`), while invoking unmodified upstream LAST (`lastdb` and `lastal`) as external subprocesses for live sequence alignment.
+
+<CardGrid>
+  <Card title="Byte-exact JCVI MCscan parity" icon="approve-check-circle">
+    Verified against pinned `tanghaibao/jcvi@90e3811` across deterministic golden suites, genome-level *Arabidopsis* CDS (18/18 end-to-end checks), and 50K × 50K legume proteomes (1,364 blocks / 82,351 lifted anchors byte-exact). See [Benchmarks & Parity](/synten/guides/benchmarks-and-parity/).
+  </Card>
+  <Card title="2×–12× faster, 3×–7× less RAM" icon="rocket">
+    Completes 50K × 50K *Glycine max* × *Medicago truncatula* proteome synteny in 8.8 s cold (7.1 s warm cached index) at 157 MiB Peak RSS, with an exact pure-Rust `QUOTA-ALIGN` solver running 10×–13× faster than OR-Tools SCIP.
+  </Card>
+  <Card title="Offline-first saved-hit mode" icon="laptop">
+    All downstream synteny stages (`blastfilter`, `scan`, `liftover`, `quota`, `mcscan`, `cscore`, `screen`, `simple`, `depth`, `summary`) run directly on `.last`, `.last.zst`, or `.last.gz` files with zero external LAST binaries installed.
+  </Card>
+  <Card title="Published via npm & GitHub Releases" icon="document">
+    Install via `npx synten` / `npm install -g synten` or standalone Linux/macOS `.tar.gz` archives shipping pinned LAST `v1655` (`GPL-3.0-or-later`) with peer-hosted Corresponding Source, or build pure-Rust `MIT OR Apache-2.0` from Git with Cargo.
+  </Card>
+</CardGrid>
+
+## Attribution
+
+`synten` is an independent Rust reimplementation whose algorithms, CLI design, and parity verification reference the Python [JCVI / MCscan (`tanghaibao/jcvi`)](https://github.com/tanghaibao/jcvi) comparative-genomics toolkit (Haibao Tang et al., `BSD-2-Clause`, *iMeta* 2024) and `QUOTA-ALIGN` (*BMC Bioinformatics* 2011). Live sequence alignment invokes unmodified upstream [LAST (`mcfrith/last`)](https://gitlab.com/mcfrith/last) (`GPL-3.0-or-later`, Martin C. Frith et al., *Genome Research* 2011) as external executables. See [Overview & Scope](/synten/getting-started/overview/#attribution-and-upstream-credits) and [Citations and specifications](/synten/reference/formats/#citations-and-specifications) for full citations and license details.

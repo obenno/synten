@@ -1,6 +1,6 @@
 # synten
 
-Native Rust comparative-genomics synteny engine reproducing JCVI's Python `MCscan` (`jcvi.compara`) workflow using upstream LAST (`lastdb` / `lastal`) as external native executables.
+A native Rust reimplementation of JCVI's `MCscan` (`jcvi.compara`) comparative-genomics synteny module, using upstream LAST (`lastdb` / `lastal`) as external native executables.
 
 - **Single native engine:** Pure-Rust downstream stages (`blastfilter`, `scan`, `liftover`, `quota`, `mcscan`, `cscore`, `screen`, `simple`, `depth`, `summary`) with streaming `.zst`/`.gz` compression and zero Python runtime.
 - **Offline-first:** Saved-hit workflows (`A.B.last`, `.last.zst`, `.last.gz`) run with zero external LAST binaries installed.
@@ -10,30 +10,11 @@ Native Rust comparative-genomics synteny engine reproducing JCVI's Python `MCsca
 
 ## Installation
 
-### 1. Cargo (Pure Rust — External LAST)
+`synten` is published via **npm** and **GitHub Releases** (standalone CLI archives) for Linux and macOS (`x64`, `arm64`), and can also be built pure-Rust from source via Cargo.
 
-Install the pure-Rust `synten` crate (Rust `>= 1.85`, `MIT OR Apache-2.0`, zero GPL binaries included):
+### 1. npm (Linux & macOS)
 
-```bash
-cargo install synten
-```
-
-For **live alignment mode**, install upstream LAST (`lastdb` and `lastal`, e.g., v1655) and make it discoverable via `PATH`, `SYNTEN_LAST_DIR`, or `--last-dir <DIR>`. **Offline saved-hit mode** works immediately with zero external binaries.
-
-### 2. Standalone Release Archives (Linux & macOS)
-
-Download the archive for your platform (`x86_64` or `arm64`) from [GitHub Releases](https://github.com/obenno/synten/releases) and extract it:
-
-```bash
-tar -xzf synten-<version>-<target>.tar.gz
-./synten-<version>-<target>/bin/synten --version
-```
-
-Each Linux/macOS archive ships `bin/synten` alongside bundled upstream `bin/lastdb` and `bin/lastal` (v1655, `GPL-3.0-or-later`). `synten` automatically discovers sibling `lastdb`/`lastal` executables beside the `synten` binary without modifying `PATH`.
-
-### 3. npm (Linux & macOS)
-
-Run via `npx` or install globally:
+Run directly via `npx` or install globally:
 
 ```bash
 npx synten --version
@@ -44,9 +25,30 @@ synten --version
 
 The top-level `synten` npm package is a thin launcher that delegates to a platform-specific optional package bundling `synten`, `lastdb`, and `lastal` for Linux (`x64`, `arm64`) and macOS (`x64`, `arm64`) with zero install-time network downloads.
 
+### 2. Standalone CLI Archives (GitHub Releases — Linux & macOS)
+
+Download the archive for your platform (`x86_64` or `arm64`) from [GitHub Releases](https://github.com/obenno/synten/releases) and extract it:
+
+```bash
+tar -xzf synten-<version>-<target>.tar.gz
+./synten-<version>-<target>/bin/synten --version
+```
+
+Each Linux/macOS archive ships `bin/synten` alongside bundled upstream `bin/lastdb` and `bin/lastal` (v1655, `GPL-3.0-or-later`). `synten` automatically discovers sibling `lastdb`/`lastal` executables beside the `synten` binary without modifying `PATH`.
+
+### 3. Build from Source with Cargo (Pure Rust — External LAST)
+
+Build the pure-Rust `synten` binary directly from Git (Rust `>= 1.85`, `MIT OR Apache-2.0`, zero GPL binaries included):
+
+```bash
+cargo install --git https://github.com/obenno/synten.git --locked
+```
+
+For **live alignment mode**, install upstream LAST (`lastdb` and `lastal`, e.g., v1655) and make it discoverable via `PATH`, `SYNTEN_LAST_DIR`, or `--last-dir <DIR>`. **Offline saved-hit mode** works immediately with zero external binaries.
+
 ### Windows Note
 
-Bundled native `lastdb` / `lastal` executables target Linux and macOS first. On Windows, run `synten` via **WSL** (Linux bundle or Cargo) or install `synten` via Cargo and provide an external LAST installation via `--last-dir` / `SYNTEN_LAST_DIR` / `PATH` (or run offline saved-hit workflows directly).
+Bundled native `lastdb` / `lastal` executables target Linux and macOS first. On Windows, run `synten` via **WSL** (Linux standalone archive or npm package) or build `synten` from source with Cargo and provide an external LAST installation via `--last-dir` / `SYNTEN_LAST_DIR` / `PATH` (or run offline saved-hit workflows directly).
 
 ---
 
@@ -101,6 +103,7 @@ When running live alignment, `synten` resolves `lastdb` and `lastal` in strict o
 
 ## Documentation
 
+- **Documentation website:** [https://obenno.github.io/synten/](https://obenno.github.io/synten/) (includes [CLI Reference](https://obenno.github.io/synten/reference/cli/), [Input & Output Formats](https://obenno.github.io/synten/reference/formats/), [Migrating from JCVI MCscan](https://obenno.github.io/synten/guides/jcvi-migration/), and AI agent endpoints [`/llms.txt`](https://obenno.github.io/synten/llms.txt) / [`/llms-full.txt`](https://obenno.github.io/synten/llms-full.txt))
 - Development target & parity specification: [`TARGET.md`](TARGET.md)
 - Technical specification: [`docs/spec/synten-v0.1-spec.md`](docs/spec/synten-v0.1-spec.md)
 - Domain glossary: [`GLOSSARY.md`](GLOSSARY.md)

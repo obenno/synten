@@ -5,9 +5,9 @@ on:
     branches: [dev, main]
   pull_request:
     branches: [dev, main]
+  workflow_dispatch:
 
-permissions:
-  contents: read
+permissions: {}
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
@@ -19,58 +19,106 @@ env:
 jobs:
   fmt:
     name: Format (rustfmt)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
+
+      - name: Setup Rust stable with rustfmt
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
           components: rustfmt
-      - run: cargo fmt --all -- --check
+
+      - name: Check formatting
+        shell: bash
+        run: cargo fmt --all -- --check
 
   check:
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    permissions:
+      contents: read
     strategy:
       fail-fast: false
       matrix:
         include:
           - name: Linux (stable)
-            os: ubuntu-latest
+            os: ubuntu-24.04
             toolchain: stable
             components: clippy
             run_clippy: true
           - name: Linux (MSRV 1.85)
-            os: ubuntu-latest
+            os: ubuntu-24.04
             toolchain: "1.85.0"
+            components: ""
             run_clippy: false
           - name: macOS (stable)
-            os: macos-latest
+            os: macos-15
             toolchain: stable
             components: clippy
             run_clippy: true
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@master
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: ${{ matrix.toolchain }}
           components: ${{ matrix.components }}
-      - uses: Swatinem/rust-cache@v2
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
       - name: Check all targets
         if: ${{ !matrix.run_clippy }}
-        run: cargo check --all-targets
+        shell: bash
+        run: cargo check --all-targets --locked
+
       - name: Clippy
         if: ${{ matrix.run_clippy }}
-        run: cargo clippy --all-targets -- -D warnings
+        shell: bash
+        run: cargo clippy --all-targets --locked -- -D warnings
+
       - name: Test (offline, no LAST required)
-        run: cargo test
+        shell: bash
+        run: cargo test --locked
 
   npm-launcher:
-    name: npm launcher tests
-    runs-on: ubuntu-latest
+    name: npm launcher, packaging & workflow tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          node-version: 20
-      - name: Run npm launcher & packaging tests
+          persist-credentials: false
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+          package-manager-cache: false
+
+      - name: Verify lockstep version SSOT
+        shell: bash
+        run: node scripts/bump-version.mjs --check
+
+      - name: Lint release shell scripts (shellcheck)
+        shell: bash
+        run: shellcheck scripts/build-last.sh scripts/package-release.sh
+
+      - name: Run npm launcher, packaging, and release guard tests
+        shell: bash
         run: npm --prefix npm/synten test
