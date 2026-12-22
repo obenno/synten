@@ -1,0 +1,68 @@
+diff --git a/src/lastal.cc b/src/lastal.cc
+index 4bad9e8..c4c4e28 100644
+--- a/src/lastal.cc
++++ b/src/lastal.cc
+@@ -1,4 +1,6 @@
+ // Copyright 2008, 2009, 2010, 2011, 2012, 2013, 2014 Martin C. Frith
++// Modified 2026-12-22 by synten contributors: set binary stdout under
++// #ifdef _WIN32 for LF parity (GPL-3.0-or-later section 5(a) notice).
+ 
+ // BLAST-like pair-wise sequence alignment, using suffix arrays.
+ 
+@@ -36,6 +38,12 @@
+ 
+ #include <mutex>
+ 
++#ifdef _WIN32
++#include <fcntl.h>
++#include <io.h>
++#include <stdio.h>
++#endif
++
+ #define ERR(x) throw std::runtime_error(x)
+ #define LOG(x) if( args.verbosity > 0 ) std::cerr << args.programName << ": " << x << '\n'
+ #define LOG2(x) if( args.verbosity > 1 ) std::cerr << args.programName << ": " << x << '\n'
+@@ -1803,6 +1811,9 @@ void lastal(int argc, char **argv) {
+ 
+ int main( int argc, char** argv )
+ try{
++#ifdef _WIN32
++  _setmode( _fileno( stdout ), _O_BINARY );
++#endif
+   lastal( argc, argv );
+   if (!flush(std::cout)) ERR( "write error" );
+   return EXIT_SUCCESS;
+diff --git a/src/lastdb.cc b/src/lastdb.cc
+index 1a23f78..7be4f87 100644
+--- a/src/lastdb.cc
++++ b/src/lastdb.cc
+@@ -1,4 +1,6 @@
+ // Copyright 2008, 2009, 2010, 2011, 2013, 2014 Martin C. Frith
++// Modified 2026-12-22 by synten contributors: set binary stdout under
++// #ifdef _WIN32 for LF parity (GPL-3.0-or-later section 5(a) notice).
+ 
+ // Read fasta-format sequences; construct a suffix array of them; and
+ // write the results to files.
+@@ -16,6 +18,12 @@
+ #include <cstdlib>  // EXIT_SUCCESS, EXIT_FAILURE
+ #include <numeric>  // accumulate
+ 
++#ifdef _WIN32
++#include <fcntl.h>
++#include <io.h>
++#include <stdio.h>
++#endif
++
+ #define ERR(x) throw std::runtime_error(x)
+ #define LOG(x) if( args.verbosity > 0 ) std::cerr << args.programName << ": " << x << '\n'
+ 
+@@ -542,6 +550,9 @@ void lastdb( int argc, char** argv ){
+ 
+ int main( int argc, char** argv )
+ try{
++#ifdef _WIN32
++  _setmode( _fileno( stdout ), _O_BINARY );
++#endif
+   lastdb( argc, argv );
+   return EXIT_SUCCESS;
+ }

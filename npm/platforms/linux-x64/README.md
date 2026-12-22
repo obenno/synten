@@ -13,7 +13,7 @@ npm install -g synten
 This package is an aggregate distribution containing two independently licensed components invoked strictly as separate OS subprocesses (zero static/dynamic linking or FFI):
 
 - **`bin/synten`** — `synten` native Rust synteny engine, dual-licensed under **`MIT OR Apache-2.0`** (see `LICENSE-MIT` and `LICENSE-APACHE`).
-- **`bin/lastdb` & `bin/lastal`** — unmodified upstream LAST (`v1655`, `mcfrith/last@74853097e479949c45736906b87b1ec9b1bd14a2`), licensed under **`GPL-3.0-or-later`** (see `COPYING.GPL-3.0`).
+- **`bin/lastdb` & `bin/lastal`** — upstream LAST (`v1655`, `mcfrith/last@74853097e479949c45736906b87b1ec9b1bd14a2`, built from unified source with `#ifdef _WIN32`-only portability patches; zero codegen change on Linux), licensed under **`GPL-3.0-or-later`** (see `COPYING.GPL-3.0`).
 
 ## GPLv3 Corresponding Source & Reproducible Build
 

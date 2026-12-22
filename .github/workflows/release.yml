@@ -91,21 +91,36 @@ jobs:
             platform_slug: linux-x64
             primary: "true"
             glibc_max: "2.35"
+            archive_ext: tar.gz
+            exe_ext: ""
           - target: aarch64-unknown-linux-gnu
             os: ubuntu-22.04-arm
             platform_slug: linux-arm64
             primary: "false"
             glibc_max: "2.35"
+            archive_ext: tar.gz
+            exe_ext: ""
           - target: x86_64-apple-darwin
             os: macos-15-intel
             platform_slug: darwin-x64
             primary: "false"
             glibc_max: ""
+            archive_ext: tar.gz
+            exe_ext: ""
           - target: aarch64-apple-darwin
             os: macos-15
             platform_slug: darwin-arm64
             primary: "false"
             glibc_max: ""
+            archive_ext: tar.gz
+            exe_ext: ""
+          - target: x86_64-pc-windows-msvc
+            os: windows-2025
+            platform_slug: win32-x64
+            primary: "false"
+            glibc_max: ""
+            archive_ext: zip
+            exe_ext: ".exe"
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -136,6 +151,21 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends build-essential zlib1g-dev binutils
 
+      - name: Setup MSYS2 UCRT64 toolchain for Windows LAST build
+        id: msys2
+        if: runner.os == 'Windows'
+        uses: msys2/setup-msys2@44f5200f40cc9c28b5d3fdc83540783f92d61f5e # v2.35.0
+        with:
+          msystem: UCRT64
+          update: true
+          path-type: minimal
+          install: >-
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-zlib
+            git
+            make
+            patch
+
       - name: Audit Cargo package list for zero GPL/bundle files (primary leg)
         if: matrix.primary == 'true'
         shell: bash
@@ -143,11 +173,20 @@ jobs:
           set -euo pipefail
           node scripts/release/release-lib.mjs verify-crate-clean
 
-      - name: Build pinned LAST v1655
+      - name: Build pinned LAST v1655 (Linux/macOS)
+        if: runner.os != 'Windows'
         shell: bash
         run: |
           set -euo pipefail
           scripts/build-last.sh --out-dir "${RUNNER_TEMP}/last-dist"
+
+      - name: Build pinned LAST v1655 (Windows MSYS2 UCRT64)
+        if: runner.os == 'Windows'
+        shell: msys2 {0}
+        run: |
+          set -euo pipefail
+          runner_temp="$(cygpath -u "${RUNNER_TEMP}")"
+          scripts/build-last.sh --out-dir "${runner_temp}/last-dist"
 
       - name: Build release synten binary
         shell: bash
@@ -155,33 +194,51 @@ jobs:
           TARGET: ${{ matrix.target }}
         run: |
           set -euo pipefail
+          if [[ "${TARGET}" == *"windows"* ]]; then
+            export RUSTFLAGS="-C target-feature=+crt-static"
+            export SYNTEN_REQUIRE_WIN32_RESOURCE=1
+          fi
           cargo build --release --locked --target "${TARGET}" --target-dir "${RUNNER_TEMP}/cargo-target"
 
       - name: Assemble release archives, npm tarballs, and run smoke tests
         shell: bash
         env:
           TARGET: ${{ matrix.target }}
+          EXE_EXT: ${{ matrix.exe_ext }}
           RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
         run: |
           set -euo pipefail
+          runner_temp="${RUNNER_TEMP}"
+          if command -v cygpath >/dev/null 2>&1; then
+            runner_temp="$(cygpath -u "${RUNNER_TEMP}")"
+          fi
           scripts/package-release.sh \
             --target "${TARGET}" \
-            --synten-bin "${RUNNER_TEMP}/cargo-target/${TARGET}/release/synten" \
-            --last-dir "${RUNNER_TEMP}/last-dist" \
+            --synten-bin "${runner_temp}/cargo-target/${TARGET}/release/synten${EXE_EXT}" \
+            --last-dir "${runner_temp}/last-dist" \
             --out-dir dist \
             --version "${RELEASE_VERSION}" \
             --smoke-test
 
-      - name: Verify binary headers and Linux ELF portability
+      - name: Verify binary headers and platform portability (ELF / Mach-O / PE)
         shell: bash
         env:
           TARGET: ${{ matrix.target }}
+          ARCHIVE_EXT: ${{ matrix.archive_ext }}
           RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
           GLIBC_MAX: ${{ matrix.glibc_max }}
+          MSYS2_LOC: ${{ steps.msys2.outputs.msys2-location }}
         run: |
           set -euo pipefail
+          if [[ -n "${MSYS2_LOC}" ]]; then
+            msys2_unix="${MSYS2_LOC}"
+            if command -v cygpath >/dev/null 2>&1; then
+              msys2_unix="$(cygpath -u "${MSYS2_LOC}")"
+            fi
+            export PATH="${msys2_unix}/ucrt64/bin:${PATH}"
+          fi
           args=(
-            --archive "dist/synten-${RELEASE_VERSION}-${TARGET}.tar.gz"
+            --archive "dist/synten-${RELEASE_VERSION}-${TARGET}.${ARCHIVE_EXT}"
             --target "${TARGET}"
           )
           if [[ -n "${GLIBC_MAX}" ]]; then
@@ -277,7 +334,7 @@ jobs:
           ls -la
 
           # Verify standalone archive and npm tarball checksums emitted by each build leg
-          for sha_file in synten-*.tar.gz.sha256 synten-*.tgz.sha256; do
+          for sha_file in synten-*.tar.gz.sha256 synten-*.zip.sha256 synten-*.tgz.sha256; do
             sha256sum -c "$sha_file"
           done
           # Keep release assets clean; all .tgz digests are recorded in SHA256SUMS.txt
@@ -289,7 +346,7 @@ jobs:
           test -s build-last.sh
           sha256sum -c last-1655-source.tar.gz.sha256
 
-          # Verify exact expected inventory across all 4 platforms + launcher
+          # Verify exact expected inventory across all 5 platforms + launcher
           for target in \
             x86_64-unknown-linux-gnu \
             aarch64-unknown-linux-gnu \
@@ -297,13 +354,14 @@ jobs:
             aarch64-apple-darwin; do
             test -s "synten-${RELEASE_VERSION}-${target}.tar.gz"
           done
-          for slug in linux-x64 linux-arm64 darwin-x64 darwin-arm64; do
+          test -s "synten-${RELEASE_VERSION}-x86_64-pc-windows-msvc.zip"
+          for slug in linux-x64 linux-arm64 darwin-x64 darwin-arm64 win32-x64; do
             test -s "synten-${slug}-${RELEASE_VERSION}.tgz"
           done
           test -s "synten-${RELEASE_VERSION}.tgz"
 
           # Generate deterministic aggregated SHA256SUMS.txt
-          LC_ALL=C sh -c 'sha256sum *.tar.gz *.tgz build-last.sh > SHA256SUMS.txt'
+          LC_ALL=C sh -c 'sha256sum *.tar.gz *.zip *.tgz build-last.sh > SHA256SUMS.txt'
           cat SHA256SUMS.txt
           sha256sum -c SHA256SUMS.txt
 

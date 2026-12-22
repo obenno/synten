@@ -309,3 +309,93 @@ test("package-release.sh assembles compliant archives, packs npm tarballs, and p
   );
   assert.equal(fs.existsSync(path.join(repo, "npm", "synten", "LICENSE-MIT")), false);
 });
+
+test("package-release.sh assembles compliant Windows .zip archive and win32-x64 npm tarball", (t) => {
+  const dir = makeTempDir(t);
+  const { repo } = stageMockRepo(dir);
+  const outDir = path.join(dir, "out");
+
+  const winLastDir = path.join(dir, "win-last-dist");
+  writeExec(path.join(winLastDir, "bin", "lastdb.exe"), "MZ fake lastdb\n");
+  writeExec(path.join(winLastDir, "bin", "lastal.exe"), "MZ fake lastal\n");
+  fs.writeFileSync(path.join(winLastDir, "COPYING.GPL-3.0"), "GNU GPL v3\n");
+  fs.writeFileSync(path.join(winLastDir, "LAST_BUILD_INFO.txt"), "LAST 1655 7485309\n");
+
+  const winSyntenBin = path.join(dir, "bin", "synten.exe");
+  writeExec(winSyntenBin, "MZ fake synten\n");
+
+  const res = spawnSync(
+    path.join(repo, "scripts", "package-release.sh"),
+    [
+      "--target",
+      "x86_64-pc-windows-msvc",
+      "--synten-bin",
+      winSyntenBin,
+      "--last-dir",
+      winLastDir,
+      "--out-dir",
+      outDir,
+      "--version",
+      "0.1.0",
+    ],
+    { encoding: "utf8" },
+  );
+  assert.equal(res.status, 0, `stdout:\n${res.stdout}\nstderr:\n${res.stderr}`);
+
+  const zipArchive = path.join(outDir, "synten-0.1.0-x86_64-pc-windows-msvc.zip");
+  const zipShaPath = `${zipArchive}.sha256`;
+  const platTgz = path.join(outDir, "synten-win32-x64-0.1.0.tgz");
+  assert.ok(fs.existsSync(zipArchive));
+  assert.ok(fs.existsSync(zipShaPath));
+  assert.ok(fs.existsSync(platTgz));
+
+  const expectedHash = crypto
+    .createHash("sha256")
+    .update(fs.readFileSync(zipArchive))
+    .digest("hex");
+  assert.equal(
+    fs.readFileSync(zipShaPath, "utf8").trim(),
+    `${expectedHash}  synten-0.1.0-x86_64-pc-windows-msvc.zip`,
+  );
+
+  // Independently verify .zip contents use forward slashes and include all required Windows entries
+  const pyBin = spawnSync("python3", ["--version"], { encoding: "utf8" }).status === 0
+    ? "python3"
+    : "python";
+  const zipListRes = spawnSync(
+    pyBin,
+    ["-c", "import sys, zipfile; print('\\n'.join(zipfile.ZipFile(sys.argv[1]).namelist()))", zipArchive],
+    { encoding: "utf8" },
+  );
+  assert.equal(zipListRes.status, 0, zipListRes.stderr);
+  const zipEntries = zipListRes.stdout
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+  for (const required of [
+    "synten-0.1.0-x86_64-pc-windows-msvc/bin/synten.exe",
+    "synten-0.1.0-x86_64-pc-windows-msvc/bin/lastdb.exe",
+    "synten-0.1.0-x86_64-pc-windows-msvc/bin/lastal.exe",
+    "synten-0.1.0-x86_64-pc-windows-msvc/COPYING.GPL-3.0",
+    "synten-0.1.0-x86_64-pc-windows-msvc/LAST_BUILD_INFO.txt",
+    "synten-0.1.0-x86_64-pc-windows-msvc/build-last.sh",
+    "synten-0.1.0-x86_64-pc-windows-msvc/README.md",
+  ]) {
+    assert.ok(zipEntries.includes(required), `Windows .zip must include ${required}`);
+  }
+
+  const platformEntries = listTarEntries(platTgz);
+  for (const required of [
+    "package/bin/synten.exe",
+    "package/bin/lastdb.exe",
+    "package/bin/lastal.exe",
+    "package/COPYING.GPL-3.0",
+    "package/build-last.sh",
+    "package/README.md",
+  ]) {
+    assert.ok(
+      platformEntries.includes(required),
+      `win32-x64 npm tarball must include ${required}`,
+    );
+  }
+});

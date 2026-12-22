@@ -55,9 +55,11 @@ cargo metadata --format-version 1 --locked
     LAST binaries. Users supply external `lastdb`/`lastal` via `PATH`,
     `SYNTEN_LAST_DIR`, or `--last-dir`, or run offline saved-hit workflows
     without LAST installed.
-  - **Standalone archives & npm platform packages:** May bundle unmodified
-    `lastdb` and `lastal` executables alongside `synten` together with
-    `COPYING.GPL-3.0`, `NOTICE`, and peer-hosted Corresponding Source
+  - **Standalone archives & npm platform packages:** May bundle compiled
+    `lastdb` and `lastal` executables (upstream v1655 with minimal
+    `#ifdef _WIN32` portability patches under `scripts/patches/last-1655/`,
+    zero codegen change on Linux/macOS) alongside `synten` together with
+    `COPYING.GPL-3.0`, `NOTICE`, and unified peer-hosted Corresponding Source
     (`last-1655-source.tar.gz`) + `scripts/build-last.sh`. See
     [`docs/gpl-compliance.md`](docs/gpl-compliance.md) for the full
     redistribution checklist.

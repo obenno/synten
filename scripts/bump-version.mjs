@@ -6,7 +6,8 @@
  *   - Cargo.toml ([package] version)
  *   - Cargo.lock (synten package stanza)
  *   - npm/synten/package.json (version + optionalDependencies)
- *   - npm/platforms/{linux-x64,linux-arm64,darwin-x64,darwin-arm64}/package.json
+ *   - npm/platforms/{linux-x64,linux-arm64,darwin-x64,darwin-arm64,win32-x64}/package.json
+ *   - website/package.json
  *
  * Usage:
  *   node scripts/bump-version.mjs <version> [--dry-run]

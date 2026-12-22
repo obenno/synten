@@ -1,9 +1,9 @@
 ---
 title: Installation
-description: Install synten via standalone Linux and macOS archives, npm packages, or Cargo source builds, and configure LAST binary discovery.
+description: Install synten via standalone Linux, macOS, and Windows x64 archives, npm packages, or Cargo source builds, and configure LAST binary discovery.
 ---
 
-Install `synten` using a prebuilt standalone archive, npm, or Cargo. Linux and macOS standalone archives and npm packages bundle compiled upstream LAST `v1655` executables (`lastdb` and `lastal`) so live alignment works immediately without modifying `PATH`.
+Install `synten` using a prebuilt standalone archive, npm, or Cargo. Linux, macOS, and Windows x64 (`v0.2.0+`) standalone archives and npm packages bundle compiled LAST `v1655` executables (`lastdb` and `lastal`) with zero external runtime dependencies so live alignment works immediately without modifying `PATH`.
 
 ## Prerequisites by install channel
 
@@ -11,18 +11,19 @@ Verify the prerequisites for your chosen channel before running install commands
 
 | Channel | Required tools | Network needed | External LAST needed |
 |---|---|---|---|
-| **Standalone archive** | `curl`, `tar`, `sha256sum` (or `shasum`) | Download archive only | No (bundled) |
-| **npm** | Node.js `>= 18` and `npm` | Registry install only (zero postinstall downloads) | No (bundled for Linux/macOS) |
+| **Standalone archive** | `curl`/`tar`/`sha256sum` (Unix) or PowerShell (Windows) | Download archive only | No (bundled) |
+| **npm** | Node.js `>= 18` and `npm` | Registry install only (zero postinstall downloads) | No (bundled for Linux/macOS/Windows x64) |
 | **Cargo from source** | Rust toolchain `>= 1.85` (`cargo`) | Git/crate fetch | Only for live alignment; zero needed for offline mode |
 
-## Install from standalone release archives (Linux and macOS)
+## Install from standalone release archives (Linux, macOS, and Windows x64)
 
-Prebuilt archives are published on [GitHub Releases](https://github.com/obenno/synten/releases) for four native targets:
+Prebuilt archives are published on [GitHub Releases](https://github.com/obenno/synten/releases) for five native targets:
 
-- `x86_64-unknown-linux-gnu` (Linux x64, `glibc >= 2.35`)
-- `aarch64-unknown-linux-gnu` (Linux ARM64, `glibc >= 2.35`)
-- `x86_64-apple-darwin` (macOS Intel x64)
-- `aarch64-apple-darwin` (macOS Apple Silicon ARM64)
+- `x86_64-unknown-linux-gnu` (Linux x64, `glibc >= 2.35`, `.tar.gz`)
+- `aarch64-unknown-linux-gnu` (Linux ARM64, `glibc >= 2.35`, `.tar.gz`)
+- `x86_64-apple-darwin` (macOS Intel x64, `.tar.gz`)
+- `aarch64-apple-darwin` (macOS Apple Silicon ARM64, `.tar.gz`)
+- `x86_64-pc-windows-msvc` (Windows x64, static MSVC CRT + UCRT, `.zip`, `v0.2.0+`)
 
 1. Download the archive and `SHA256SUMS.txt` for your target (replace `<version>` and `<target>` with the release version and target triple):
 
@@ -66,9 +67,9 @@ Prebuilt archives are published on [GitHub Releases](https://github.com/obenno/s
 
 > **macOS Gatekeeper note:** If macOS blocks a directly downloaded unsigned binary with a quarantine prompt, clear the quarantine attribute on the extracted directory (`xattr -dr com.apple.quarantine "./synten-${VERSION}-${TARGET}"`) or verify the GitHub Release provenance attestation via `gh release verify "v${VERSION}"`.
 
-## Install via npm (Linux and macOS)
+## Install via npm (Linux, macOS, and Windows x64)
 
-The `synten` npm package is a thin JavaScript CLI launcher published to the npm registry alongside four platform-specific optional dependencies (`synten-linux-x64`, `synten-linux-arm64`, `synten-darwin-x64`, `synten-darwin-arm64`) bundling `synten`, `lastdb`, and `lastal` with zero `postinstall` network downloads.
+The `synten` npm package is a thin JavaScript CLI launcher published to the npm registry alongside five platform-specific optional dependencies (`synten-linux-x64`, `synten-linux-arm64`, `synten-darwin-x64`, `synten-darwin-arm64`, `synten-win32-x64`) bundling `synten`, `lastdb`, and `lastal` with zero `postinstall` network downloads.
 
 ### Option 1: Run on demand with `npx`
 
@@ -125,10 +126,30 @@ synten --version
 
 ## Run on Windows
 
-Native bundled `lastdb` and `lastal` executables target Linux and macOS. Windows users have two supported options:
+Native Windows x64 standalone `.zip` archives and the `synten-win32-x64` npm package (`v0.2.0+`) ship statically linked `synten.exe`, `lastdb.exe`, and `lastal.exe` requiring no VC++ Redistributable, MinGW DLLs, Cygwin, or WSL.
 
-- **WSL (recommended for live alignment):** Install the Linux `x86_64-unknown-linux-gnu` standalone archive or npm package inside Windows Subsystem for Linux (Ubuntu/Debian).
-- **Native Windows (offline or external LAST):** Compile `synten` from source with Cargo (`rustup` + `cargo install --git https://github.com/obenno/synten.git --locked`) to run all offline saved-hit stages natively, or supply external `lastdb`/`lastal` binaries via `--last-dir` or `SYNTEN_LAST_DIR`.
+### Standalone Windows `.zip` (PowerShell)
+
+```powershell
+$VERSION = "0.2.0"
+$ARCHIVE = "synten-$VERSION-x86_64-pc-windows-msvc.zip"
+$BASE_URL = "https://github.com/obenno/synten/releases/download/v$VERSION"
+
+Invoke-WebRequest "$BASE_URL/$ARCHIVE" -OutFile $ARCHIVE
+Invoke-WebRequest "$BASE_URL/SHA256SUMS.txt" -OutFile SHA256SUMS.txt
+
+# Verify SHA-256 checksum
+$expected = (Select-String -Path SHA256SUMS.txt -Pattern ([regex]::Escape($ARCHIVE))).Line.Split()[0]
+$actual = (Get-FileHash $ARCHIVE -Algorithm SHA256).Hash.ToLower()
+if ($actual -ne $expected) { throw "Checksum mismatch: $actual != $expected" }
+
+Expand-Archive $ARCHIVE -DestinationPath . -Force
+.\synten-$VERSION-x86_64-pc-windows-msvc\bin\synten.exe --version
+```
+
+> **Windows SmartScreen note:** Release `.exe` binaries are unsigned and verified via `SHA256SUMS.txt` and GitHub SLSA provenance (`gh release verify "v$VERSION"`). Installs via `npm` or PowerShell `Invoke-WebRequest` typically run without SmartScreen prompts; if you downloaded the `.zip` via a web browser and Windows blocks execution, run `Get-ChildItem -Recurse .\synten-$VERSION-x86_64-pc-windows-msvc | Unblock-File`.
+
+- **Windows ARM64:** Run the `x64` bundle via Prism emulation, run the Linux archive inside WSL2, or compile pure-Rust `synten` via Cargo (`cargo install --git https://github.com/obenno/synten.git --locked`).
 
 ## LAST binary discovery precedence
 

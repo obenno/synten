@@ -28,8 +28,10 @@ arguments and stdout/stderr pipes. `synten` never links against LAST
 statically, dynamically, or via C/C++ FFI.
 
 Standalone release archives and platform-specific npm packages may bundle
-unmodified compiled `lastdb` and `lastal` executables alongside `synten`
-as an aggregate distribution:
+compiled `lastdb` and `lastal` executables (upstream v1655 plus minimal
+`#ifdef _WIN32` portability patches under `scripts/patches/last-1655/`,
+zero codegen change on Linux/macOS) alongside `synten` as an aggregate
+distribution:
 
   - Upstream project: LAST (Martin C. Frith)
   - Repository: https://gitlab.com/mcfrith/last
@@ -42,12 +44,13 @@ release archive or npm platform package:
 
   1. A full copy of the GNU General Public License v3.0 (`COPYING.GPL-3.0`)
      is included alongside the bundled binaries.
-  2. Exact matching Corresponding Source (`last-1655-source.tar.gz`,
-     matching commit `74853097e479949c45736906b87b1ec9b1bd14a2`) and the
-     reproducible build script (`scripts/build-last.sh`) are published
-     alongside the binary release assets on the same release host
-     (https://github.com/obenno/synten/releases) in accordance with
-     GPLv3 Section 6(d).
+  2. Exact matching unified Corresponding Source (`last-1655-source.tar.gz`,
+     based on commit `74853097e479949c45736906b87b1ec9b1bd14a2` with the
+     applied `#ifdef _WIN32` patches and GPLv3 Section 5(a) modification
+     notices) and the reproducible build script (`scripts/build-last.sh`)
+     are published alongside the binary release assets on the same release
+     host (https://github.com/obenno/synten/releases) in accordance with
+     GPLv3 Sections 5(a) and 6(d).
   3. Users may always replace or bypass bundled LAST binaries by passing
      `--last-dir <DIR>`, setting `SYNTEN_LAST_DIR`, installing `synten`
      via Cargo with an external LAST installation on `PATH`, or running

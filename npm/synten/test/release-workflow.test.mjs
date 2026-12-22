@@ -17,6 +17,7 @@ import {
   verifyCrateFileList,
   verifyLinuxElfPortability,
   verifyVersionSsot,
+  verifyWindowsPeImports,
 } from "../../../scripts/release/release-lib.mjs";
 import { bumpRepoVersion } from "../../../scripts/bump-version.mjs";
 
@@ -205,19 +206,27 @@ test("release.yml enforces split retry-safe job DAG, environment isolation, OIDC
   assert.match(jobs["publish-npm"], /name:\s*npm-publish/);
   assert.match(jobs["publish-release"], /name:\s*release/);
 
-  // Build artifact hygiene + explicit ./ tarball dry-run path
+  // Build artifact hygiene + explicit ./ tarball dry-run path + Windows x64 leg
   assert.match(jobs.build, /compression-level:\s*0/);
   assert.match(jobs.build, /if-no-files-found:\s*error/);
   assert.match(jobs.build, /npm publish "\.\/dist\/\$\{plat_tgz\}"/);
   assert.match(jobs.build, /npm publish "\.\/dist\/\$\{main_tgz\}"/);
   assert.match(jobs.build, /verify-crate-clean/);
   assert.match(jobs.build, /verify-binaries/);
+  assert.match(jobs.build, /target:\s*x86_64-pc-windows-msvc/);
+  assert.match(jobs.build, /os:\s*windows-2025/);
+  assert.match(jobs.build, /platform_slug:\s*win32-x64/);
+  assert.match(jobs.build, /msys2\/setup-msys2@[0-9a-f]{40}/);
+  assert.match(jobs.build, /target-feature=\+crt-static/);
+  assert.match(jobs.build, /SYNTEN_REQUIRE_WIN32_RESOURCE=1/);
 
-  // Stage SLSA attestation + draft-first release + GH_REPO without checkout
+  // Stage SLSA attestation + draft-first release + GH_REPO without checkout + Windows .zip
   assert.match(jobs.stage, /actions\/attest-build-provenance@[0-9a-f]{40}/);
   assert.match(jobs.stage, /subject-checksums:\s*dist\/SHA256SUMS\.txt/);
   assert.match(jobs.stage, /--draft/);
   assert.match(jobs.stage, /GH_REPO:\s*\$\{\{\s*github\.repository\s*\}\}/);
+  assert.match(jobs.stage, /x86_64-pc-windows-msvc\.zip/);
+  assert.match(jobs.stage, /win32-x64/);
 
   // Publish npm OIDC (id-token: write, Node 24, no ambient NODE_AUTH_TOKEN)
   assert.match(jobs["publish-npm"], /id-token:\s*write/);
@@ -230,10 +239,12 @@ test("release.yml enforces split retry-safe job DAG, environment isolation, OIDC
   assert.match(jobs["publish-release"], /gh release edit "\$\{TAG\}" --draft=false --prerelease=false --latest/);
 });
 
-test("ci.yml includes workflow_dispatch and Dependabot updates github-actions on dev", () => {
+test("ci.yml includes workflow_dispatch, Windows (stable), and Dependabot updates github-actions on dev", () => {
   const ciYaml = fs.readFileSync(CI_YML, "utf8");
   assert.match(ciYaml, /^\s+workflow_dispatch:/m);
   assert.match(ciYaml, /bump-version\.mjs --check/);
+  assert.match(ciYaml, /name:\s*Windows \(stable\)/);
+  assert.match(ciYaml, /os:\s*windows-2025/);
 
   const depYaml = fs.readFileSync(DEPENDABOT_YML, "utf8");
   assert.match(depYaml, /package-ecosystem:\s*"github-actions"/);
@@ -374,10 +385,10 @@ test("bumpRepoVersion updates all tracked manifests in lockstep and detects drif
 
   // --dry-run does not mutate files
   const dry = bumpRepoVersion(dir, "0.2.0-rc.1", { dryRun: true });
-  assert.equal(dry.changed.length, 8);
+  assert.equal(dry.changed.length, 9);
   assert.equal(readCargoVersion(path.join(dir, "Cargo.toml")), readCargoVersion(path.join(REPO_ROOT, "Cargo.toml")));
 
-  // Real bump updates Cargo.toml, Cargo.lock, npm/synten, and all 4 platform packages
+  // Real bump updates Cargo.toml, Cargo.lock, npm/synten, all 5 platform packages, and website/package.json
   const applied = bumpRepoVersion(dir, "0.2.0-rc.1");
   assert.equal(applied.version, "0.2.0-rc.1");
   assert.equal(applied.channel, "rc");
@@ -514,6 +525,94 @@ test("verifyBinaryHeaderBuffer accepts exact ELF/Mach-O headers and rejects muta
   assert.throws(
     () => verifyBinaryHeaderBuffer(makeValidMachoHeader(0x0100000c, 6), "aarch64-apple-darwin"),
     /MH_EXECUTE/,
+  );
+});
+
+function makeValidPeHeader(
+  machine = 0x8664,
+  optionalMagic = 0x020b,
+  characteristics = 0x0022,
+  sizeOfOptionalHeader = 0x00f0,
+) {
+  const buf = Buffer.alloc(256, 0);
+  buf[0] = 0x4d; // M
+  buf[1] = 0x5a; // Z
+  const peOffset = 0x80;
+  buf.writeUInt32LE(peOffset, 0x3c);
+  buf[peOffset] = 0x50; // P
+  buf[peOffset + 1] = 0x45; // E
+  buf[peOffset + 2] = 0x00;
+  buf[peOffset + 3] = 0x00;
+  buf.writeUInt16LE(machine, peOffset + 4);
+  buf.writeUInt16LE(sizeOfOptionalHeader, peOffset + 20);
+  buf.writeUInt16LE(characteristics, peOffset + 22);
+  buf.writeUInt16LE(optionalMagic, peOffset + 24);
+  return buf;
+}
+
+test("verifyBinaryHeaderBuffer accepts PE32+ x86_64 executables and rejects mutated headers", () => {
+  const ok = verifyBinaryHeaderBuffer(makeValidPeHeader(), "x86_64-pc-windows-msvc");
+  assert.equal(ok.format, "pe");
+  assert.equal(ok.machine, 0x8664);
+
+  // Reject wrong CPU machine (ARM64 0xaa64 on x64 target)
+  assert.throws(
+    () => verifyBinaryHeaderBuffer(makeValidPeHeader(0xaa64), "x86_64-pc-windows-msvc"),
+    /PE COFF machine mismatch/,
+  );
+  // Reject PE32 (32-bit 0x010b) instead of PE32+ (64-bit 0x020b)
+  assert.throws(
+    () => verifyBinaryHeaderBuffer(makeValidPeHeader(0x8664, 0x010b), "x86_64-pc-windows-msvc"),
+    /PE32\+/,
+  );
+  // Reject DLL image (IMAGE_FILE_DLL = 0x2000)
+  assert.throws(
+    () => verifyBinaryHeaderBuffer(makeValidPeHeader(0x8664, 0x020b, 0x2002), "x86_64-pc-windows-msvc"),
+    /not DLL/,
+  );
+  // Reject missing/truncated optional header (SizeOfOptionalHeader < 2)
+  assert.throws(
+    () => verifyBinaryHeaderBuffer(makeValidPeHeader(0x8664, 0x020b, 0x0022, 0), "x86_64-pc-windows-msvc"),
+    /SizeOfOptionalHeader/,
+  );
+});
+
+test("verifyWindowsPeImports allows built-in Windows OS/UCRT DLLs and rejects non-system DLLs", () => {
+  const cleanObjdump = `
+The Import Tables (interpreted .idata section contents)
+	DLL Name: KERNEL32.dll
+	DLL Name: ntdll.dll
+	DLL Name: bcryptprimitives.dll
+	DLL Name: api-ms-win-crt-runtime-l1-1-0.dll
+	DLL Name: api-ms-win-crt-heap-l1-1-0.dll
+`;
+  const ok = verifyWindowsPeImports(cleanObjdump, "bin/lastal.exe");
+  assert.equal(ok.ok, true);
+  assert.equal(ok.dlls.length, 5);
+
+  for (const badDll of [
+    "libstdc++-6.dll",
+    "libgcc_s_seh-1.dll",
+    "libwinpthread-1.dll",
+    "zlib1.dll",
+    "VCRUNTIME140.dll",
+    "cygwin1.dll",
+    "msys-2.0.dll",
+  ]) {
+    assert.throws(
+      () =>
+        verifyWindowsPeImports(
+          `${cleanObjdump}\tDLL Name: ${badDll}\n`,
+          "bin/lastal.exe",
+        ),
+      /forbidden non-system Windows DLL/,
+    );
+  }
+
+  // Fail-closed when no DLL imports are listed
+  assert.throws(
+    () => verifyWindowsPeImports("No import table here\n", "bin/synten.exe"),
+    /no DLL Name imports found/,
   );
 });
 

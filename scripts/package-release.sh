@@ -8,9 +8,10 @@ usage() {
   cat <<'EOF'
 Usage: scripts/package-release.sh [OPTIONS]
 
-Assemble standalone release archive (.tar.gz + .sha256) and npm release tarballs
-(platform optional package + thin synten launcher) with strict GPL-3.0+ compliance
-verification and optional end-to-end smoke testing.
+Assemble standalone release archive (.tar.gz on Linux/macOS or .zip on Windows,
+plus .sha256) and npm release tarballs (platform optional package + thin synten
+launcher) with strict GPL-3.0+ compliance verification and optional end-to-end
+smoke testing.
 
 Required options:
   --target <triple>      Target triple:
@@ -18,9 +19,11 @@ Required options:
                            aarch64-unknown-linux-gnu
                            x86_64-apple-darwin
                            aarch64-apple-darwin
-  --synten-bin <path>    Path to compiled native synten binary
+                           x86_64-pc-windows-msvc
+  --synten-bin <path>    Path to compiled native synten binary (synten or synten.exe)
   --last-dir <dir>       Directory produced by scripts/build-last.sh containing:
-                           bin/lastdb, bin/lastal, COPYING.GPL-3.0, LAST_BUILD_INFO.txt
+                           bin/lastdb[.exe], bin/lastal[.exe],
+                           COPYING.GPL-3.0, LAST_BUILD_INFO.txt
   --out-dir <dir>        Output directory for archives, checksums, and npm .tgz files
 
 Optional:
@@ -51,13 +54,83 @@ require_exec() {
 sha256_file() {
   local dir="$1"
   local file="$2"
+  local digest
   if command -v sha256sum >/dev/null 2>&1; then
-    (cd "$dir" && sha256sum "$file")
+    digest="$(cd "$dir" && sha256sum "$file" | awk '{print $1}')"
   elif command -v shasum >/dev/null 2>&1; then
-    (cd "$dir" && shasum -a 256 "$file")
+    digest="$(cd "$dir" && shasum -a 256 "$file" | awk '{print $1}')"
   else
     die "neither sha256sum nor shasum found on PATH"
   fi
+  printf '%s  %s\n' "$digest" "$file"
+}
+
+find_python() {
+  local cand
+  for cand in python3 python; do
+    if command -v "$cand" >/dev/null 2>&1 && "$cand" --version >/dev/null 2>&1; then
+      echo "$cand"
+      return 0
+    fi
+  done
+  die "working python3 (or python) is required for Windows .zip archive packaging"
+}
+
+create_zip_archive() {
+  local base_dir="$1"
+  local root_name="$2"
+  local zip_out="$3"
+  local py
+  py="$(find_python)"
+  "$py" - "$base_dir" "$root_name" "$zip_out" <<'PY'
+import os
+import sys
+import zipfile
+
+base_dir, root_name, zip_out = sys.argv[1], sys.argv[2], sys.argv[3]
+src_root = os.path.join(base_dir, root_name)
+
+entries = []
+for dirpath, dirnames, filenames in os.walk(src_root):
+    dirnames.sort()
+    filenames.sort()
+    for fname in filenames:
+        full = os.path.join(dirpath, fname)
+        rel = os.path.relpath(full, base_dir).replace(os.sep, "/").replace("\\", "/")
+        entries.append((full, rel))
+
+with zipfile.ZipFile(zip_out, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
+    for full, rel in entries:
+        zf.write(full, arcname=rel)
+PY
+}
+
+list_zip_entries() {
+  local zip_path="$1"
+  local py
+  py="$(find_python)"
+  "$py" - "$zip_path" <<'PY'
+import sys
+import zipfile
+
+with zipfile.ZipFile(sys.argv[1], "r") as zf:
+    for name in zf.namelist():
+        sys.stdout.write(name + "\n")
+PY
+}
+
+extract_zip_archive() {
+  local zip_path="$1"
+  local dest_dir="$2"
+  local py
+  py="$(find_python)"
+  "$py" - "$zip_path" "$dest_dir" <<'PY'
+import sys
+import zipfile
+
+with zipfile.ZipFile(sys.argv[1], "r") as zf:
+    zf.extractall(sys.argv[2])
+PY
 }
 
 default_version_from_cargo() {
@@ -71,7 +144,7 @@ default_version_from_cargo() {
       print
       exit
     }
-  ' "$cargo_toml"
+  ' "$cargo_toml" | tr -d '\r'
 }
 
 target_to_platform_slug() {
@@ -80,17 +153,17 @@ target_to_platform_slug() {
     aarch64-unknown-linux-gnu) echo "linux-arm64" ;;
     x86_64-apple-darwin) echo "darwin-x64" ;;
     aarch64-apple-darwin) echo "darwin-arm64" ;;
+    x86_64-pc-windows-msvc) echo "win32-x64" ;;
     *)
-      die "unsupported --target '${1}' (expected x86_64-unknown-linux-gnu, aarch64-unknown-linux-gnu, x86_64-apple-darwin, or aarch64-apple-darwin)"
+      die "unsupported --target '${1}' (expected x86_64-unknown-linux-gnu, aarch64-unknown-linux-gnu, x86_64-apple-darwin, aarch64-apple-darwin, or x86_64-pc-windows-msvc)"
       ;;
   esac
 }
 
-verify_tarball_entries() {
+verify_listing_entries() {
   local archive="$1"
-  shift
-  local listing
-  listing="$(tar -tzf "$archive" | sed 's|^\./||')"
+  local listing="$2"
+  shift 2
   local missing=0
   for expected in "$@"; do
     if ! printf '%s\n' "$listing" | grep -Fxq "$expected"; then
@@ -101,6 +174,22 @@ verify_tarball_entries() {
   if [[ "$missing" -ne 0 ]]; then
     die "compliance check failed for ${archive}"
   fi
+}
+
+verify_tarball_entries() {
+  local archive="$1"
+  shift
+  local listing
+  listing="$(tar -tzf "$archive" | tr -d '\r' | sed 's|^\./||')"
+  verify_listing_entries "$archive" "$listing" "$@"
+}
+
+verify_zip_entries() {
+  local archive="$1"
+  shift
+  local listing
+  listing="$(list_zip_entries "$archive" | tr -d '\r' | sed 's|^\./||')"
+  verify_listing_entries "$archive" "$listing" "$@"
 }
 
 write_synthetic_protein_fixture() {
@@ -164,7 +253,7 @@ run_smoke_suite_for_runner() {
 
   echo "==> Smoke test (${label}): --version"
   local ver_out
-  ver_out="$(env -u SYNTEN_LAST_DIR -u SYNTEN_BINARY_PATH PATH="" "${runner[@]}" --version)"
+  ver_out="$(env -u SYNTEN_LAST_DIR -u SYNTEN_BINARY_PATH PATH="" "${runner[@]}" --version | tr -d '\r')"
   echo "    ${ver_out}"
   [[ "$ver_out" == synten* ]] || die "unexpected --version output for ${label}: ${ver_out}"
 
@@ -266,14 +355,23 @@ PLATFORM_TEMPLATE="${REPO_ROOT}/npm/platforms/${PLATFORM_SLUG}/package.json"
 PLATFORM_README="${REPO_ROOT}/npm/platforms/${PLATFORM_SLUG}/README.md"
 BUILD_LAST_SCRIPT="${REPO_ROOT}/scripts/build-last.sh"
 
+IS_WINDOWS_TARGET=0
+EXE_EXT=""
+ARCHIVE_EXT="tar.gz"
+if [[ "$TARGET" == *"windows"* ]]; then
+  IS_WINDOWS_TARGET=1
+  EXE_EXT=".exe"
+  ARCHIVE_EXT="zip"
+fi
+
 command -v tar >/dev/null 2>&1 || die "tar is required"
 command -v node >/dev/null 2>&1 || die "node is required"
 command -v npm >/dev/null 2>&1 || die "npm is required"
 
 # Pre-flight validation of all binaries and license/compliance files
-require_exec "$SYNTEN_BIN" "synten"
-require_exec "${LAST_DIR}/bin/lastdb" "lastdb"
-require_exec "${LAST_DIR}/bin/lastal" "lastal"
+require_exec "$SYNTEN_BIN" "synten${EXE_EXT}"
+require_exec "${LAST_DIR}/bin/lastdb${EXE_EXT}" "lastdb${EXE_EXT}"
+require_exec "${LAST_DIR}/bin/lastal${EXE_EXT}" "lastal${EXE_EXT}"
 require_file "${LAST_DIR}/COPYING.GPL-3.0" "COPYING.GPL-3.0"
 require_file "${LAST_DIR}/LAST_BUILD_INFO.txt" "LAST_BUILD_INFO.txt"
 require_file "$BUILD_LAST_SCRIPT" "scripts/build-last.sh"
@@ -296,16 +394,20 @@ WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/synten-package-XXXXXX")"
 trap 'rm -rf "$WORK_DIR"' EXIT
 
 # ---------------------------------------------------------------------------
-# 1. Assemble standalone archive: synten-<ver>-<target>.tar.gz + .sha256
+# 1. Assemble standalone archive:
+#    synten-<ver>-<target>.(tar.gz|zip) + .sha256
 # ---------------------------------------------------------------------------
 ARCHIVE_ROOT="synten-${VERSION}-${TARGET}"
 STANDALONE_STAGE="${WORK_DIR}/standalone/${ARCHIVE_ROOT}"
 mkdir -p "${STANDALONE_STAGE}/bin"
 
-cp "$SYNTEN_BIN" "${STANDALONE_STAGE}/bin/synten"
-cp "${LAST_DIR}/bin/lastdb" "${STANDALONE_STAGE}/bin/lastdb"
-cp "${LAST_DIR}/bin/lastal" "${STANDALONE_STAGE}/bin/lastal"
-chmod 0755 "${STANDALONE_STAGE}/bin/synten" "${STANDALONE_STAGE}/bin/lastdb" "${STANDALONE_STAGE}/bin/lastal"
+cp "$SYNTEN_BIN" "${STANDALONE_STAGE}/bin/synten${EXE_EXT}"
+cp "${LAST_DIR}/bin/lastdb${EXE_EXT}" "${STANDALONE_STAGE}/bin/lastdb${EXE_EXT}"
+cp "${LAST_DIR}/bin/lastal${EXE_EXT}" "${STANDALONE_STAGE}/bin/lastal${EXE_EXT}"
+chmod 0755 \
+  "${STANDALONE_STAGE}/bin/synten${EXE_EXT}" \
+  "${STANDALONE_STAGE}/bin/lastdb${EXE_EXT}" \
+  "${STANDALONE_STAGE}/bin/lastal${EXE_EXT}"
 
 cp "${REPO_ROOT}/LICENSE-MIT" "${STANDALONE_STAGE}/LICENSE-MIT"
 cp "${REPO_ROOT}/LICENSE-APACHE" "${STANDALONE_STAGE}/LICENSE-APACHE"
@@ -317,9 +419,13 @@ cp "$BUILD_LAST_SCRIPT" "${STANDALONE_STAGE}/build-last.sh"
 chmod 0755 "${STANDALONE_STAGE}/build-last.sh"
 cp "${REPO_ROOT}/README.md" "${STANDALONE_STAGE}/README.md"
 
-STANDALONE_ARCHIVE="${OUT_DIR}/${ARCHIVE_ROOT}.tar.gz"
-COPYFILE_DISABLE=1 tar -C "${WORK_DIR}/standalone" -czf "$STANDALONE_ARCHIVE" "$ARCHIVE_ROOT"
-sha256_file "$OUT_DIR" "${ARCHIVE_ROOT}.tar.gz" > "${STANDALONE_ARCHIVE}.sha256"
+STANDALONE_ARCHIVE="${OUT_DIR}/${ARCHIVE_ROOT}.${ARCHIVE_EXT}"
+if [[ "$IS_WINDOWS_TARGET" -eq 1 ]]; then
+  create_zip_archive "${WORK_DIR}/standalone" "$ARCHIVE_ROOT" "$STANDALONE_ARCHIVE"
+else
+  COPYFILE_DISABLE=1 tar -C "${WORK_DIR}/standalone" -czf "$STANDALONE_ARCHIVE" "$ARCHIVE_ROOT"
+fi
+sha256_file "$OUT_DIR" "${ARCHIVE_ROOT}.${ARCHIVE_EXT}" > "${STANDALONE_ARCHIVE}.sha256"
 
 # ---------------------------------------------------------------------------
 # 2. Assemble npm platform package tarball + thin synten launcher tarball
@@ -328,10 +434,13 @@ sha256_file "$OUT_DIR" "${ARCHIVE_ROOT}.tar.gz" > "${STANDALONE_ARCHIVE}.sha256"
 NPM_PLATFORM_STAGE="${WORK_DIR}/npm-platform"
 mkdir -p "${NPM_PLATFORM_STAGE}/bin"
 cp "$PLATFORM_TEMPLATE" "${NPM_PLATFORM_STAGE}/package.json"
-cp "$SYNTEN_BIN" "${NPM_PLATFORM_STAGE}/bin/synten"
-cp "${LAST_DIR}/bin/lastdb" "${NPM_PLATFORM_STAGE}/bin/lastdb"
-cp "${LAST_DIR}/bin/lastal" "${NPM_PLATFORM_STAGE}/bin/lastal"
-chmod 0755 "${NPM_PLATFORM_STAGE}/bin/synten" "${NPM_PLATFORM_STAGE}/bin/lastdb" "${NPM_PLATFORM_STAGE}/bin/lastal"
+cp "$SYNTEN_BIN" "${NPM_PLATFORM_STAGE}/bin/synten${EXE_EXT}"
+cp "${LAST_DIR}/bin/lastdb${EXE_EXT}" "${NPM_PLATFORM_STAGE}/bin/lastdb${EXE_EXT}"
+cp "${LAST_DIR}/bin/lastal${EXE_EXT}" "${NPM_PLATFORM_STAGE}/bin/lastal${EXE_EXT}"
+chmod 0755 \
+  "${NPM_PLATFORM_STAGE}/bin/synten${EXE_EXT}" \
+  "${NPM_PLATFORM_STAGE}/bin/lastdb${EXE_EXT}" \
+  "${NPM_PLATFORM_STAGE}/bin/lastal${EXE_EXT}"
 
 cp "${REPO_ROOT}/LICENSE-MIT" "${NPM_PLATFORM_STAGE}/LICENSE-MIT"
 cp "${REPO_ROOT}/LICENSE-APACHE" "${NPM_PLATFORM_STAGE}/LICENSE-APACHE"
@@ -387,24 +496,30 @@ require_file "$MAIN_TGZ" "npm main launcher tarball"
 # 3. Strict GPL-3.0+ & license compliance verification on packed artifacts
 # ---------------------------------------------------------------------------
 echo "==> Verifying GPL-3.0+ & license compliance in packed artifacts"
-verify_tarball_entries "$STANDALONE_ARCHIVE" \
-  "${ARCHIVE_ROOT}/bin/synten" \
-  "${ARCHIVE_ROOT}/bin/lastdb" \
-  "${ARCHIVE_ROOT}/bin/lastal" \
-  "${ARCHIVE_ROOT}/LICENSE-MIT" \
-  "${ARCHIVE_ROOT}/LICENSE-APACHE" \
-  "${ARCHIVE_ROOT}/COPYING.GPL-3.0" \
-  "${ARCHIVE_ROOT}/NOTICE" \
-  "${ARCHIVE_ROOT}/LICENSES.md" \
-  "${ARCHIVE_ROOT}/LAST_BUILD_INFO.txt" \
-  "${ARCHIVE_ROOT}/build-last.sh" \
+STANDALONE_REQUIRED=(
+  "${ARCHIVE_ROOT}/bin/synten${EXE_EXT}"
+  "${ARCHIVE_ROOT}/bin/lastdb${EXE_EXT}"
+  "${ARCHIVE_ROOT}/bin/lastal${EXE_EXT}"
+  "${ARCHIVE_ROOT}/LICENSE-MIT"
+  "${ARCHIVE_ROOT}/LICENSE-APACHE"
+  "${ARCHIVE_ROOT}/COPYING.GPL-3.0"
+  "${ARCHIVE_ROOT}/NOTICE"
+  "${ARCHIVE_ROOT}/LICENSES.md"
+  "${ARCHIVE_ROOT}/LAST_BUILD_INFO.txt"
+  "${ARCHIVE_ROOT}/build-last.sh"
   "${ARCHIVE_ROOT}/README.md"
+)
+if [[ "$IS_WINDOWS_TARGET" -eq 1 ]]; then
+  verify_zip_entries "$STANDALONE_ARCHIVE" "${STANDALONE_REQUIRED[@]}"
+else
+  verify_tarball_entries "$STANDALONE_ARCHIVE" "${STANDALONE_REQUIRED[@]}"
+fi
 
 verify_tarball_entries "$PLATFORM_TGZ" \
   "package/package.json" \
-  "package/bin/synten" \
-  "package/bin/lastdb" \
-  "package/bin/lastal" \
+  "package/bin/synten${EXE_EXT}" \
+  "package/bin/lastdb${EXE_EXT}" \
+  "package/bin/lastal${EXE_EXT}" \
   "package/LICENSE-MIT" \
   "package/LICENSE-APACHE" \
   "package/COPYING.GPL-3.0" \
@@ -434,8 +549,12 @@ echo "    NPM main:   ${MAIN_TGZ}"
 if [[ "$SMOKE_TEST" -eq 1 ]]; then
   SMOKE_STANDALONE="${WORK_DIR}/smoke-standalone"
   mkdir -p "$SMOKE_STANDALONE"
-  tar -xzf "$STANDALONE_ARCHIVE" -C "$SMOKE_STANDALONE"
-  STANDALONE_BIN="${SMOKE_STANDALONE}/${ARCHIVE_ROOT}/bin/synten"
+  if [[ "$IS_WINDOWS_TARGET" -eq 1 ]]; then
+    extract_zip_archive "$STANDALONE_ARCHIVE" "$SMOKE_STANDALONE"
+  else
+    tar -xzf "$STANDALONE_ARCHIVE" -C "$SMOKE_STANDALONE"
+  fi
+  STANDALONE_BIN="${SMOKE_STANDALONE}/${ARCHIVE_ROOT}/bin/synten${EXE_EXT}"
   run_smoke_suite_for_runner "standalone" "$SMOKE_STANDALONE" "$STANDALONE_BIN"
 
   SMOKE_NPM="${WORK_DIR}/smoke-npm"
@@ -452,9 +571,11 @@ EOF
     npm install --offline --no-audit --no-fund --omit=optional "$PLATFORM_TGZ" "$MAIN_TGZ" >/dev/null
   )
   NODE_BIN="$(command -v node)"
-  NPM_BIN="${SMOKE_NPM}/node_modules/.bin/synten"
-  require_exec "$NPM_BIN" "installed npm synten bin"
-  run_smoke_suite_for_runner "npm" "$SMOKE_NPM" "$NODE_BIN" "$NPM_BIN"
+  NPM_SHIM="${SMOKE_NPM}/node_modules/.bin/synten"
+  require_file "$NPM_SHIM" "installed npm .bin/synten shim"
+  NPM_LAUNCHER_JS="${SMOKE_NPM}/node_modules/synten/bin/synten.js"
+  require_file "$NPM_LAUNCHER_JS" "installed npm synten launcher script"
+  run_smoke_suite_for_runner "npm" "$SMOKE_NPM" "$NODE_BIN" "$NPM_LAUNCHER_JS"
 
   echo "==> All smoke tests passed!"
 fi
