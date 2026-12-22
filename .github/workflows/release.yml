@@ -91,21 +91,36 @@ jobs:
             platform_slug: linux-x64
             primary: "true"
             glibc_max: "2.35"
+            archive_ext: tar.gz
+            exe_ext: ""
           - target: aarch64-unknown-linux-gnu
             os: ubuntu-22.04-arm
             platform_slug: linux-arm64
             primary: "false"
             glibc_max: "2.35"
+            archive_ext: tar.gz
+            exe_ext: ""
           - target: x86_64-apple-darwin
             os: macos-15-intel
             platform_slug: darwin-x64
             primary: "false"
             glibc_max: ""
+            archive_ext: tar.gz
+            exe_ext: ""
           - target: aarch64-apple-darwin
             os: macos-15
             platform_slug: darwin-arm64
             primary: "false"
             glibc_max: ""
+            archive_ext: tar.gz
+            exe_ext: ""
+          - target: x86_64-pc-windows-msvc
+            os: windows-2025
+            platform_slug: win32-x64
+            primary: "false"
+            glibc_max: ""
+            archive_ext: zip
+            exe_ext: ".exe"
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -136,6 +151,21 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends build-essential zlib1g-dev binutils
 
+      - name: Setup MSYS2 UCRT64 toolchain for Windows LAST build
+        id: msys2
+        if: runner.os == 'Windows'
+        uses: msys2/setup-msys2@44f5200f40cc9c28b5d3fdc83540783f92d61f5e # v2.35.0
+        with:
+          msystem: UCRT64
+          update: true
+          path-type: minimal
+          install: >-
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-zlib
+            git
+            make
+            patch
+
       - name: Audit Cargo package list for zero GPL/bundle files (primary leg)
         if: matrix.primary == 'true'
         shell: bash
@@ -143,11 +173,32 @@ jobs:
           set -euo pipefail
           node scripts/release/release-lib.mjs verify-crate-clean
 
-      - name: Build pinned LAST v1655
+      - name: Export LAST v1655 and build offline from the release source (primary leg)
+        if: matrix.primary == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          scripts/build-last.sh --source-tarball-out dist/last-1655-source.tar.gz
+          (cd dist && sha256sum -c last-1655-source.tar.gz.sha256)
+          # Run the bundled script outside the checkout, without the repository patch directory.
+          cp scripts/build-last.sh "${RUNNER_TEMP}/build-last.sh"
+          bash "${RUNNER_TEMP}/build-last.sh" --source-tarball dist/last-1655-source.tar.gz \
+            --out-dir "${RUNNER_TEMP}/last-dist"
+
+      - name: Build pinned LAST v1655 (other Linux/macOS)
+        if: runner.os != 'Windows' && matrix.primary != 'true'
         shell: bash
         run: |
           set -euo pipefail
           scripts/build-last.sh --out-dir "${RUNNER_TEMP}/last-dist"
+
+      - name: Build pinned LAST v1655 (Windows MSYS2 UCRT64)
+        if: runner.os == 'Windows'
+        shell: msys2 {0}
+        run: |
+          set -euo pipefail
+          runner_temp="$(cygpath -u "${RUNNER_TEMP}")"
+          scripts/build-last.sh --out-dir "${runner_temp}/last-dist"
 
       - name: Build release synten binary
         shell: bash
@@ -155,33 +206,51 @@ jobs:
           TARGET: ${{ matrix.target }}
         run: |
           set -euo pipefail
+          if [[ "${TARGET}" == *"windows"* ]]; then
+            export RUSTFLAGS="-C target-feature=+crt-static"
+            export SYNTEN_REQUIRE_WIN32_RESOURCE=1
+          fi
           cargo build --release --locked --target "${TARGET}" --target-dir "${RUNNER_TEMP}/cargo-target"
 
       - name: Assemble release archives, npm tarballs, and run smoke tests
         shell: bash
         env:
           TARGET: ${{ matrix.target }}
+          EXE_EXT: ${{ matrix.exe_ext }}
           RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
         run: |
           set -euo pipefail
+          package_tmp="${RUNNER_TEMP}"
+          if command -v cygpath >/dev/null 2>&1; then
+            package_tmp="$(cygpath -u "${RUNNER_TEMP}")"
+          fi
           scripts/package-release.sh \
             --target "${TARGET}" \
-            --synten-bin "${RUNNER_TEMP}/cargo-target/${TARGET}/release/synten" \
-            --last-dir "${RUNNER_TEMP}/last-dist" \
+            --synten-bin "${package_tmp}/cargo-target/${TARGET}/release/synten${EXE_EXT}" \
+            --last-dir "${package_tmp}/last-dist" \
             --out-dir dist \
             --version "${RELEASE_VERSION}" \
             --smoke-test
 
-      - name: Verify binary headers and Linux ELF portability
+      - name: Verify binary headers and platform portability (ELF / Mach-O / PE)
         shell: bash
         env:
           TARGET: ${{ matrix.target }}
+          ARCHIVE_EXT: ${{ matrix.archive_ext }}
           RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
           GLIBC_MAX: ${{ matrix.glibc_max }}
+          MSYS2_LOC: ${{ steps.msys2.outputs.msys2-location }}
         run: |
           set -euo pipefail
+          if [[ -n "${MSYS2_LOC}" ]]; then
+            msys2_unix="${MSYS2_LOC}"
+            if command -v cygpath >/dev/null 2>&1; then
+              msys2_unix="$(cygpath -u "${MSYS2_LOC}")"
+            fi
+            export PATH="${msys2_unix}/ucrt64/bin:${PATH}"
+          fi
           args=(
-            --archive "dist/synten-${RELEASE_VERSION}-${TARGET}.tar.gz"
+            --archive "dist/synten-${RELEASE_VERSION}-${TARGET}.${ARCHIVE_EXT}"
             --target "${TARGET}"
           )
           if [[ -n "${GLIBC_MAX}" ]]; then
@@ -218,17 +287,10 @@ jobs:
               --dry-run --offline --ignore-scripts --access public --tag "${NPM_TAG}"
             sha_cmd "${main_tgz}" > "dist/${main_tgz}.sha256"
 
-            if [[ ! -f "${RUNNER_TEMP}/last-dist/last-1655-source.tar.gz" ]]; then
-              echo "ERROR: missing GPLv3 corresponding source tarball last-1655-source.tar.gz" >&2
-              exit 1
-            fi
-            if [[ ! -f "${RUNNER_TEMP}/last-dist/last-1655-source.tar.gz.sha256" ]]; then
-              echo "ERROR: missing GPLv3 corresponding source checksum last-1655-source.tar.gz.sha256" >&2
-              exit 1
-            fi
-            cp "${RUNNER_TEMP}/last-dist/last-1655-source.tar.gz" dist/last-1655-source.tar.gz
-            cp "${RUNNER_TEMP}/last-dist/last-1655-source.tar.gz.sha256" dist/last-1655-source.tar.gz.sha256
-            cp scripts/build-last.sh dist/build-last.sh
+            # The packaged source and checksum must match the offline build's copies.
+            cmp dist/last-1655-source.tar.gz "${RUNNER_TEMP}/last-dist/last-1655-source.tar.gz"
+            cmp dist/last-1655-source.tar.gz.sha256 "${RUNNER_TEMP}/last-dist/last-1655-source.tar.gz.sha256"
+            cp "${RUNNER_TEMP}/build-last.sh" dist/build-last.sh
             chmod 0755 dist/build-last.sh
           else
             # Keep a single copy of the arch-independent launcher tarball from the primary leg
@@ -277,7 +339,7 @@ jobs:
           ls -la
 
           # Verify standalone archive and npm tarball checksums emitted by each build leg
-          for sha_file in synten-*.tar.gz.sha256 synten-*.tgz.sha256; do
+          for sha_file in synten-*.tar.gz.sha256 synten-*.zip.sha256 synten-*.tgz.sha256; do
             sha256sum -c "$sha_file"
           done
           # Keep release assets clean; all .tgz digests are recorded in SHA256SUMS.txt
@@ -289,7 +351,7 @@ jobs:
           test -s build-last.sh
           sha256sum -c last-1655-source.tar.gz.sha256
 
-          # Verify exact expected inventory across all 4 platforms + launcher
+          # Verify exact expected inventory across all 5 platforms + launcher
           for target in \
             x86_64-unknown-linux-gnu \
             aarch64-unknown-linux-gnu \
@@ -297,13 +359,14 @@ jobs:
             aarch64-apple-darwin; do
             test -s "synten-${RELEASE_VERSION}-${target}.tar.gz"
           done
-          for slug in linux-x64 linux-arm64 darwin-x64 darwin-arm64; do
+          test -s "synten-${RELEASE_VERSION}-x86_64-pc-windows-msvc.zip"
+          for slug in linux-x64 linux-arm64 darwin-x64 darwin-arm64 win32-x64; do
             test -s "synten-${slug}-${RELEASE_VERSION}.tgz"
           done
           test -s "synten-${RELEASE_VERSION}.tgz"
 
           # Generate deterministic aggregated SHA256SUMS.txt
-          LC_ALL=C sh -c 'sha256sum *.tar.gz *.tgz build-last.sh > SHA256SUMS.txt'
+          LC_ALL=C sh -c 'sha256sum synten-*.tar.gz *.zip *.tgz last-1655-source.tar.gz last-1655-source.tar.gz.sha256 build-last.sh > SHA256SUMS.txt'
           cat SHA256SUMS.txt
           sha256sum -c SHA256SUMS.txt
 
@@ -361,9 +424,45 @@ jobs:
             gh release create "${TAG}" dist/* "${extra_flags[@]}"
           fi
 
+  publish-release:
+    name: Publish GitHub Release (${{ needs.prepare.outputs.tag }})
+    needs: [prepare, stage]
+    if: needs.prepare.outputs.should_publish == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment:
+      name: release
+      url: https://github.com/${{ github.repository }}/releases/tag/${{ needs.prepare.outputs.tag }}
+    permissions:
+      contents: write
+    steps:
+      - name: Publish staged draft GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          CHANNEL: ${{ needs.prepare.outputs.channel }}
+          IS_PRERELEASE: ${{ needs.prepare.outputs.is_prerelease }}
+          MAKE_LATEST: ${{ needs.prepare.outputs.make_latest }}
+        run: |
+          set -euo pipefail
+          if [[ "${IS_PRERELEASE}" == "true" ]]; then
+            gh release edit "${TAG}" --draft=false --prerelease --latest=false
+          else
+            gh release edit "${TAG}" --draft=false --prerelease=false --latest
+          fi
+
+          {
+            echo "## synten ${TAG} published on GitHub"
+            echo ""
+            echo "- **Channel:** \`${CHANNEL}\` (prerelease=\`${IS_PRERELEASE}\`, latest=\`${MAKE_LATEST}\`)"
+            echo "- **Verify:** \`gh release verify ${TAG}\`"
+          } >> "${GITHUB_STEP_SUMMARY}"
+
   publish-npm:
     name: Publish npm packages (${{ needs.prepare.outputs.npm_tag }})
-    needs: [prepare, stage]
+    needs: [prepare, stage, publish-release]
     if: needs.prepare.outputs.should_publish_npm == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
@@ -392,6 +491,39 @@ jobs:
           name: ${{ needs.stage.outputs.bundle_artifact }}
           path: dist
 
+      - name: Verify public LAST source assets before every npm publish attempt
+        shell: bash
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+          EXPECTED_SUMS_SHA256: ${{ needs.stage.outputs.sha256sums_digest }}
+        run: |
+          set -euo pipefail
+          digest="$(sha256sum dist/SHA256SUMS.txt | awk '{print $1}')"
+          if [[ -z "${EXPECTED_SUMS_SHA256}" || "${digest}" != "${EXPECTED_SUMS_SHA256}" ]]; then
+            echo "ERROR: Missing or incorrect staged SHA256SUMS.txt digest" >&2
+            exit 1
+          fi
+
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "${tmp}"' EXIT
+          assets=(last-1655-source.tar.gz last-1655-source.tar.gz.sha256 build-last.sh)
+          for asset in "${assets[@]}"; do
+            if ! awk -v file="${asset}" '$2 == file { print; n++ } END { exit n != 1 }' \
+                dist/SHA256SUMS.txt >> "${tmp}/SHA256SUMS.txt"; then
+              echo "ERROR: Expected one staged checksum for ${asset}" >&2
+              exit 1
+            fi
+          done
+
+          base="https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}"
+          for asset in "${assets[@]}"; do
+            env -i PATH="${PATH}" curl --disable --fail --location --silent --show-error \
+              --proto '=https' --proto-redir '=https' --connect-timeout 10 --max-time 60 \
+              --retry 4 --retry-all-errors --retry-max-time 120 \
+              --output "${tmp}/${asset}" "${base}/${asset}"
+          done
+          (cd "${tmp}" && sha256sum -c --strict SHA256SUMS.txt)
+
       - name: Publish platform packages then root launcher via OIDC
         shell: bash
         env:
@@ -413,50 +545,9 @@ jobs:
             --private-repo "${PRIVATE_REPO}" \
             --expected-sums-sha256 "${EXPECTED_SUMS_SHA256}"
 
-  publish-release:
-    name: Publish GitHub Release (${{ needs.prepare.outputs.tag }})
-    needs: [prepare, stage, publish-npm]
-    if: >-
-      always()
-      && needs.prepare.outputs.should_publish == 'true'
-      && needs.stage.result == 'success'
-      && (needs.publish-npm.result == 'success' || needs.publish-npm.result == 'skipped')
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    environment:
-      name: release
-      url: https://github.com/${{ github.repository }}/releases/tag/${{ needs.prepare.outputs.tag }}
-    permissions:
-      contents: write
-    steps:
-      - name: Publish staged draft GitHub Release
-        shell: bash
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GH_REPO: ${{ github.repository }}
-          TAG: ${{ needs.prepare.outputs.tag }}
-          CHANNEL: ${{ needs.prepare.outputs.channel }}
-          IS_PRERELEASE: ${{ needs.prepare.outputs.is_prerelease }}
-          MAKE_LATEST: ${{ needs.prepare.outputs.make_latest }}
-          NPM_TAG: ${{ needs.prepare.outputs.npm_tag }}
-          NPM_RESULT: ${{ needs.publish-npm.result }}
-        run: |
-          set -euo pipefail
-          if [[ "${IS_PRERELEASE}" == "true" ]]; then
-            gh release edit "${TAG}" --draft=false --prerelease --latest=false
-          else
-            gh release edit "${TAG}" --draft=false --prerelease=false --latest
-          fi
-
           {
-            echo "## synten ${TAG} published"
+            echo "## synten@${RELEASE_VERSION} verified on npm"
             echo ""
-            echo "- **Channel:** \`${CHANNEL}\` (prerelease=\`${IS_PRERELEASE}\`, latest=\`${MAKE_LATEST}\`)"
-            echo "- **npm publish:** \`${NPM_RESULT}\` (dist-tag: \`${NPM_TAG}\`)"
-            echo ""
-            echo "### Verification commands"
-            echo '```bash'
-            echo "gh release verify ${TAG}"
-            echo "npm view synten dist-tags"
-            echo '```'
+            echo "- **Dist-tag:** \`${NPM_TAG}\`"
+            echo "- **Verify:** \`npm view synten dist-tags\`"
           } >> "${GITHUB_STEP_SUMMARY}"

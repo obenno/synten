@@ -18,14 +18,19 @@ must satisfy the GPLv3 Section 6 redistribution obligations below.
 - **Pinned version:** `v1655`
 - **Pinned commit SHA:** `74853097e479949c45736906b87b1ec9b1bd14a2`
 - **Build script:** [`scripts/build-last.sh`](../scripts/build-last.sh)
-- **Patches policy:** Bundled `lastdb` and `lastal` binaries are built from
-  **unmodified** upstream source at the exact pinned commit above. If any
-  portability or build patch is ever required in the future, it **must** be:
-  1. Committed under `scripts/patches/last-<version>/` and applied
+- **Patches policy:** Bundled `lastdb`/`lastal` binaries are built from
+  upstream `v1655` (`74853097e479949c45736906b87b1ec9b1bd14a2`) plus two
+  minimal `#ifdef _WIN32`-guarded portability patches under
+  `scripts/patches/last-1655/` (`0001-win32-filemap.patch` for Win32 file
+  mapping and `0002-win32-binary-stdout.patch` for LF binary stdout parity,
+  plus `win32-utf8.manifest` / `win32-last{db,al}.rc` resources linked only
+  on Windows). On Linux and macOS all patched code is compiled out (zero
+  codegen change vs unmodified upstream). Every patch is:
+  1. Committed under `scripts/patches/last-1655/` and applied
      deterministically by `scripts/build-last.sh`,
-  2. Included inside the published `last-<version>-source.tar.gz`
-     Corresponding Source archive (with prominent modification notices per
-     GPLv3 §5(a)), and
+  2. Included (both applied and raw under `synten-patches/`) inside the
+     single unified `last-1655-source.tar.gz` Corresponding Source archive
+     with prominent GPLv3 §5(a) modification notices, and
   3. Recorded in `LAST_BUILD_INFO.txt` shipped inside each bundle.
 
 ---
@@ -36,6 +41,16 @@ Under GPLv3 §6(d), when object code is offered for download from a
 designated network server, Corresponding Source must be offered on the same
 server (or equivalent access without charge) at no additional barrier.
 
+For live tags, the [release workflow](../.github/workflows/release.yml) runs
+`prepare` → `build` → `stage` (draft) → `publish-release` (GitHub) → `publish-npm`
+(platform packages, then launcher). `skip_npm` stops after GitHub publication.
+Dry runs publish nothing and skip the public release asset checks.
+
+Before publishing any npm package, `publish-npm` checks `SHA256SUMS.txt` against
+the digest from `stage`, then anonymously downloads the three source assets
+listed below from that exact tag. Each download must match its own staged
+SHA-256. Inaccessible assets, including those in private repositories, block npm.
+
 For every tagged release on `https://github.com/obenno/synten/releases`:
 
 1. Generate the deterministic Corresponding Source tarball and checksum via:
@@ -44,29 +59,35 @@ For every tagged release on `https://github.com/obenno/synten/releases`:
    ```
 2. Upload **`last-1655-source.tar.gz`**, **`last-1655-source.tar.gz.sha256`**,
    and **`build-last.sh`** (copied from `scripts/build-last.sh`) as release
-   assets alongside every standalone archive (`synten-<version>-<target>.tar.gz`)
-   and platform bundle, and include them in `SHA256SUMS.txt`.
+   assets alongside every standalone archive (`synten-<version>-<target>.tar.gz`
+   or `.zip`) and platform bundle, and include them in `SHA256SUMS.txt`.
 3. Include `build-last.sh` (copied from `scripts/build-last.sh`) directly
    inside every standalone archive and npm platform package, as well as in the
    tagged repository tree and referenced in `NOTICE` and `LAST_BUILD_INFO.txt`.
-4. Verify offline reproducibility from the published source tarball:
+4. The primary Linux release job verifies the checksum and builds LAST once,
+   offline, using the exported archive and a copy of `build-last.sh` outside
+   the checkout. It compares the build's archive and checksum to the release
+   assets before upload. To repeat this check with the three downloaded assets:
    ```bash
-   scripts/build-last.sh \
+   (cd dist && sha256sum -c last-1655-source.tar.gz.sha256)
+   bash dist/build-last.sh \
      --source-tarball dist/last-1655-source.tar.gz \
      --out-dir /tmp/last-rebuild-verify
+   cmp dist/last-1655-source.tar.gz /tmp/last-rebuild-verify/last-1655-source.tar.gz
+   cmp dist/last-1655-source.tar.gz.sha256 /tmp/last-rebuild-verify/last-1655-source.tar.gz.sha256
    ```
 
 ---
 
 ## 3. Required Files Inside Every Redistributed Binary Bundle
 
-### A. Standalone Archives (`synten-<version>-<target>.tar.gz`)
+### A. Standalone Archives (`synten-<version>-<target>.(tar.gz|zip)`)
 
-Every Linux and macOS standalone archive **must** contain:
+Every Linux/macOS `.tar.gz` and Windows `.zip` standalone archive **must** contain:
 
-- `bin/synten` — `synten` Rust CLI (`MIT OR Apache-2.0`)
-- `bin/lastdb` — upstream LAST `v1655` (`GPL-3.0-or-later`)
-- `bin/lastal` — upstream LAST `v1655` (`GPL-3.0-or-later`)
+- `bin/synten[.exe]` — `synten` Rust CLI (`MIT OR Apache-2.0`)
+- `bin/lastdb[.exe]` — upstream LAST `v1655` (`GPL-3.0-or-later`)
+- `bin/lastal[.exe]` — upstream LAST `v1655` (`GPL-3.0-or-later`)
 - `LICENSE-MIT` — MIT license text for `synten`
 - `LICENSE-APACHE` — Apache License 2.0 text for `synten`
 - `COPYING.GPL-3.0` — full GNU General Public License v3.0 text copied
@@ -84,10 +105,10 @@ Every Linux and macOS standalone archive **must** contain:
 - **Top-level launcher package (`synten`):** Contains only JS launcher code,
   `README.md`, and `MIT OR Apache-2.0` license files (`LICENSE-MIT`,
   `LICENSE-APACHE`, `NOTICE`); contains **no** compiled binaries.
-- **Platform optional packages (Linux `x64`/`arm64`, macOS `x64`/`arm64`):**
-  Every platform package that ships `bin/lastdb` and `bin/lastal` **must**
+- **Platform optional packages (Linux `x64`/`arm64`, macOS `x64`/`arm64`, Windows `x64`):**
+  Every platform package that ships `bin/lastdb[.exe]` and `bin/lastal[.exe]` **must**
   include:
-  - `bin/synten`, `bin/lastdb`, `bin/lastal`
+  - `bin/synten[.exe]`, `bin/lastdb[.exe]`, `bin/lastal[.exe]`
   - `LICENSE-MIT`, `LICENSE-APACHE`
   - `COPYING.GPL-3.0` (full GPLv3 text from upstream LAST)
   - `NOTICE` (with Corresponding Source URL pointing to the matching GitHub
@@ -129,8 +150,14 @@ Before publishing any release containing `lastdb`/`lastal` binaries:
 
 - [ ] `scripts/build-last.sh` verified exact commit `74853097e479949c45736906b87b1ec9b1bd14a2`
 - [ ] `last-1655-source.tar.gz`, `last-1655-source.tar.gz.sha256`, and `build-last.sh` built/staged and attached to the GitHub Release (and listed in `SHA256SUMS.txt`)
-- [ ] Every standalone `.tar.gz` contains `LICENSE-MIT`, `LICENSE-APACHE`, `COPYING.GPL-3.0`, `NOTICE`, `LICENSES.md`, `LAST_BUILD_INFO.txt`, `build-last.sh`, and `README.md`
+- [ ] Every standalone `.tar.gz`/`.zip` contains `LICENSE-MIT`, `LICENSE-APACHE`, `COPYING.GPL-3.0`, `NOTICE`, `LICENSES.md`, `LAST_BUILD_INFO.txt`, `build-last.sh`, and `README.md`
 - [ ] Every npm platform package contains `LICENSE-MIT`, `LICENSE-APACHE`, `COPYING.GPL-3.0`, `NOTICE`, `LAST_BUILD_INFO.txt`, `build-last.sh`, and `README.md`
 - [ ] `cargo package --list` contains only pure-Rust `MIT OR Apache-2.0` files (zero LAST binaries)
 - [ ] Offline `PATH=""` smoke test passes on pure-Rust `cargo install` build
 - [ ] Live smoke test passes on standalone and npm bundles using bundled sibling `lastdb`/`lastal`
+
+If `publish-npm` fails after GitHub publication, use **Re-run failed jobs**
+in the original Actions run before the staged bundle expires (seven days from
+staging). Only `publish-npm` should rerun. It reuses the original bundle and
+digest, repeats the public source checks, and skips package versions already
+on npm. Never restage or replace a published release.

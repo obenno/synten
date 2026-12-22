@@ -31,15 +31,15 @@ function writeExecutable(filePath, content = "#!/bin/sh\nexit 0\n") {
   return filePath;
 }
 
-test("maps supported Linux and macOS platform/arch pairs to platform package names", () => {
+test("maps supported Linux, macOS, and Windows x64 platform/arch pairs to platform package names", () => {
   assert.equal(getPlatformPackageName("linux", "x64"), "synten-linux-x64");
   assert.equal(getPlatformPackageName("linux", "arm64"), "synten-linux-arm64");
   assert.equal(getPlatformPackageName("darwin", "x64"), "synten-darwin-x64");
   assert.equal(getPlatformPackageName("darwin", "arm64"), "synten-darwin-arm64");
+  assert.equal(getPlatformPackageName("win32", "x64"), "synten-win32-x64");
 });
 
 test("returns null for unsupported platforms and architectures", () => {
-  assert.equal(getPlatformPackageName("win32", "x64"), null);
   assert.equal(getPlatformPackageName("win32", "arm64"), null);
   assert.equal(getPlatformPackageName("freebsd", "x64"), null);
   assert.equal(getPlatformPackageName("linux", "ia32"), null);
@@ -108,21 +108,58 @@ test("resolveSynten resolves bundled platform optional package and sets bundledL
   assert.equal(resolved.binaryPath, bundledBin);
   assert.equal(resolved.bundledLastDir, path.dirname(bundledBin));
   assert.equal(resolved.source, "platform-package");
+
+  // Windows x64 resolves synten-win32-x64/bin/synten.exe
+  const winBundledBin = writeExecutable(path.join(dir, "synten-win32-x64", "bin", "synten.exe"));
+  const winResolved = resolveSynten({
+    platform: "win32",
+    arch: "x64",
+    env: { PATH: "" },
+    resolvePackage: (specifier) => {
+      assert.equal(specifier, "synten-win32-x64/bin/synten.exe");
+      return winBundledBin;
+    },
+  });
+  assert.equal(winResolved.binaryPath, winBundledBin);
+  assert.equal(winResolved.bundledLastDir, path.dirname(winBundledBin));
+  assert.equal(winResolved.source, "platform-package");
 });
 
 test("buildChildEnv injects SYNTEN_LAST_DIR only when user has not set it", () => {
-  const injected = buildChildEnv({ PATH: "/usr/bin" }, "/pkg/bin");
+  const injected = buildChildEnv({ PATH: "/usr/bin" }, "/pkg/bin", "linux");
   assert.equal(injected.SYNTEN_LAST_DIR, "/pkg/bin");
   assert.equal(injected.PATH, "/usr/bin");
 
   const preserved = buildChildEnv(
     { PATH: "/usr/bin", SYNTEN_LAST_DIR: "/user/last/bin" },
     "/pkg/bin",
+    "linux",
   );
   assert.equal(preserved.SYNTEN_LAST_DIR, "/user/last/bin");
 
-  const none = buildChildEnv({ PATH: "/usr/bin" }, null);
+  // Windows env keys are case-insensitive even on plain copied objects
+  const preservedWinLower = buildChildEnv(
+    { Path: "C:\\Windows", synten_last_dir: "C:\\custom\\last" },
+    "C:\\pkg\\bin",
+    "win32",
+  );
+  assert.equal(preservedWinLower.synten_last_dir, "C:\\custom\\last");
+  assert.equal(Object.prototype.hasOwnProperty.call(preservedWinLower, "SYNTEN_LAST_DIR"), false);
+
+  const none = buildChildEnv({ PATH: "/usr/bin" }, null, "linux");
   assert.equal(Object.prototype.hasOwnProperty.call(none, "SYNTEN_LAST_DIR"), false);
+});
+
+test("resolveSynten honors case-insensitive synten_binary_path on Windows", () => {
+  const customExe = "C:\\tools\\synten.exe";
+  const resolved = resolveSynten({
+    platform: "win32",
+    arch: "x64",
+    env: { synten_binary_path: customExe, Path: "" },
+    isExecutable: (p) => p === customExe,
+  });
+  assert.equal(resolved.binaryPath, customExe);
+  assert.equal(resolved.source, "env");
 });
 
 test("resolveSynten falls back to PATH while skipping the JS launcher itself (self-recursion guard)", (t) => {
@@ -171,18 +208,18 @@ test("resolveSynten falls back to PATH while skipping the JS launcher itself (se
   );
 });
 
-test("resolveSynten gives actionable error on Windows / unsupported platforms", () => {
+test("resolveSynten gives actionable error on unsupported platforms", () => {
   assert.throws(
     () =>
       resolveSynten({
         platform: "win32",
-        arch: "x64",
+        arch: "arm64",
         env: { PATH: "" },
       }),
     (err) => {
-      assert.match(err.message, /win32\/x64/);
-      assert.match(err.message, /Linux.*macOS/i);
-      assert.match(err.message, /cargo install synten/i);
+      assert.match(err.message, /win32\/arm64/);
+      assert.match(err.message, /Linux.*macOS.*Windows/i);
+      assert.ok(err.message.includes("cargo install --git https://github.com/obenno/synten.git --locked"));
       assert.match(err.message, /WSL/i);
       return true;
     },
@@ -280,31 +317,28 @@ test("CLI launcher resolves bundled platform package and injects SYNTEN_LAST_DIR
     path.join(dir, "node_modules", pkgName, "package.json"),
     JSON.stringify({ name: pkgName, version: "0.1.0" }),
   );
-  writeExecutable(
-    path.join(platformBinDir, "synten"),
-    `#!/bin/sh
-printf 'LAST_DIR=%s\\n' "$SYNTEN_LAST_DIR"
-`,
-  );
+  const exeName = process.platform === "win32" ? "synten.exe" : "synten";
+  fs.copyFileSync(process.execPath, path.join(platformBinDir, exeName));
 
   const stagedLauncher = path.join(pkgRoot, "bin", "synten.js");
+  const args = [stagedLauncher, "-e", "console.log(process.env.SYNTEN_LAST_DIR)"];
 
   // 1. Auto-injects SYNTEN_LAST_DIR when unset
-  const injected = spawnSync(process.execPath, [stagedLauncher], {
+  const injected = spawnSync(process.execPath, args, {
     env: { PATH: "" },
     encoding: "utf8",
   });
   assert.equal(injected.status, 0, injected.stderr);
-  assert.equal(injected.stdout.trim(), `LAST_DIR=${platformBinDir}`);
+  assert.equal(injected.stdout.trim(), fs.realpathSync(platformBinDir));
 
   // 2. Preserves user-supplied SYNTEN_LAST_DIR
   const customLastDir = path.join(dir, "user-last-bin");
-  const preserved = spawnSync(process.execPath, [stagedLauncher], {
+  const preserved = spawnSync(process.execPath, args, {
     env: { PATH: "", SYNTEN_LAST_DIR: customLastDir },
     encoding: "utf8",
   });
   assert.equal(preserved.status, 0, preserved.stderr);
-  assert.equal(preserved.stdout.trim(), `LAST_DIR=${customLastDir}`);
+  assert.equal(preserved.stdout.trim(), customLastDir);
 });
 
 test("CLI launcher skips self symlink on PATH and invokes next native binary (or fails cleanly)", (t) => {
@@ -378,6 +412,7 @@ test("npm launcher and platform package manifests stay aligned and GPL-compliant
     ["linux-arm64", "linux", "arm64"],
     ["darwin-x64", "darwin", "x64"],
     ["darwin-arm64", "darwin", "arm64"],
+    ["win32-x64", "win32", "x64"],
   ];
 
   for (const [slug, expectedOs, expectedCpu] of expectedPlatforms) {

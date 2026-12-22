@@ -1,0 +1,15 @@
+# Enforce LF line endings across all platforms (including Windows runners with
+# core.autocrlf=true) so golden fixtures, shell scripts, and unified patches
+# remain byte-identical across Linux, macOS, and Windows.
+* text=auto eol=lf
+
+*.sh text eol=lf
+*.patch text eol=lf
+*.rc text eol=lf
+*.manifest text eol=lf
+tests/fixtures/** text eol=lf
+
+*.zst binary
+*.gz binary
+*.tgz binary
+*.zip binary

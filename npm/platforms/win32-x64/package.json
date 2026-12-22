@@ -1,0 +1,32 @@
+{
+  "name": "synten-win32-x64",
+  "version": "0.1.0",
+  "description": "Windows x64 native binaries for synten (MIT OR Apache-2.0) bundled with LAST v1655 lastdb.exe/lastal.exe (GPL-3.0-or-later)",
+  "license": "(MIT OR Apache-2.0) AND GPL-3.0-or-later",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/obenno/synten.git",
+    "directory": "npm/platforms/win32-x64"
+  },
+  "homepage": "https://obenno.github.io/synten/",
+  "bugs": {
+    "url": "https://github.com/obenno/synten/issues"
+  },
+  "os": [
+    "win32"
+  ],
+  "cpu": [
+    "x64"
+  ],
+  "preferUnplugged": true,
+  "files": [
+    "bin/",
+    "LICENSE-MIT",
+    "LICENSE-APACHE",
+    "COPYING.GPL-3.0",
+    "NOTICE",
+    "LAST_BUILD_INFO.txt",
+    "build-last.sh",
+    "README.md"
+  ]
+}

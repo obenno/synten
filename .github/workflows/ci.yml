@@ -45,6 +45,8 @@ jobs:
     timeout-minutes: 25
     permissions:
       contents: read
+    env:
+      SYNTEN_REQUIRE_WIN32_RESOURCE: "1"
     strategy:
       fail-fast: false
       matrix:
@@ -61,6 +63,11 @@ jobs:
             run_clippy: false
           - name: macOS (stable)
             os: macos-15
+            toolchain: stable
+            components: clippy
+            run_clippy: true
+          - name: Windows (stable)
+            os: windows-2025
             toolchain: stable
             components: clippy
             run_clippy: true
@@ -92,6 +99,11 @@ jobs:
       - name: Test (offline, no LAST required)
         shell: bash
         run: cargo test --locked
+
+      - name: Test bundled npm launcher on Windows
+        if: runner.os == 'Windows'
+        shell: bash
+        run: node --test --test-name-pattern='^CLI launcher resolves bundled platform package' npm/synten/test/launcher.test.mjs
 
   npm-launcher:
     name: npm launcher, packaging & workflow tests

@@ -9,10 +9,12 @@ description: Understand the MIT OR Apache-2.0 and GPL-3.0-or-later aggregate lic
 
 | Distribution | Included components | License | GPL binaries included |
 |---|---|---|---|
-| **Source repository / Cargo build** | `synten` Rust engine, CLI, permissive Rust crates | `MIT OR Apache-2.0` | None (`0` GPL files; audited via `cargo package --list`) |
+| **Packaged Cargo crate** | `synten` Rust engine, CLI, permissive Rust crates | `MIT OR Apache-2.0` | None (`0` GPL files; audited via `cargo package --list`) |
 | **Top-level npm package (`synten`)** | Thin JavaScript launcher (`bin/synten.js`, `lib/resolve.js`), `LICENSE-MIT`, `LICENSE-APACHE`, `NOTICE` | `MIT OR Apache-2.0` | None |
-| **Standalone release archives** (`synten-<ver>-<target>.tar.gz`) | `bin/synten` + unmodified `bin/lastdb`, `bin/lastal` (LAST `v1655`) + full compliance bundle | Aggregate: `(MIT OR Apache-2.0) AND GPL-3.0-or-later` | Yes (invoked strictly as external OS subprocesses) |
-| **npm platform packages** (`synten-linux-*`, `synten-darwin-*`) | `bin/synten` + unmodified `bin/lastdb`, `bin/lastal` (LAST `v1655`) + full compliance bundle | Aggregate: `(MIT OR Apache-2.0) AND GPL-3.0-or-later` | Yes (invoked strictly as external OS subprocesses) |
+| **Standalone release archives** (`synten-<ver>-<target>.(tar.gz\|zip)`) | `bin/synten[.exe]` + `bin/lastdb[.exe]`, `bin/lastal[.exe]` (LAST `v1655` + minimal `#ifdef _WIN32` patches) + full compliance bundle | Aggregate: `(MIT OR Apache-2.0) AND GPL-3.0-or-later` | Yes (invoked strictly as external OS subprocesses) |
+| **npm platform packages** (`synten-linux-*`, `synten-darwin-*`, `synten-win32-x64`) | `bin/synten[.exe]` + `bin/lastdb[.exe]`, `bin/lastal[.exe]` (LAST `v1655` + minimal `#ifdef _WIN32` patches) + full compliance bundle | Aggregate: `(MIT OR Apache-2.0) AND GPL-3.0-or-later` | Yes (invoked strictly as external OS subprocesses) |
+
+The repository includes `GPL-3.0-or-later` patches and resources under `scripts/patches/last-1655/`. Cargo excludes them from the packaged crate.
 
 `synten` invokes `lastdb` and `lastal` solely as separate external OS subprocesses over standard CLI arguments and stdout/stderr pipes. `synten` never links against LAST statically, dynamically, or via C/C++ FFI.
 
@@ -20,9 +22,9 @@ description: Understand the MIT OR Apache-2.0 and GPL-3.0-or-later aggregate lic
 
 Whenever compiled `lastdb` and `lastal` binaries are redistributed in GitHub Release archives or npm platform packages, every release satisfies GPLv3 Section 6 redistribution obligations:
 
-1. **Exact pinned unmodified source:** Built from upstream [`mcfrith/last`](https://gitlab.com/mcfrith/last) `v1655` (commit `74853097e479949c45736906b87b1ec9b1bd14a2`).
-2. **Peer-hosted Corresponding Source:** Every GitHub Release attaches `last-1655-source.tar.gz`, `last-1655-source.tar.gz.sha256`, and `build-last.sh` alongside the binary archives, all verified inside `SHA256SUMS.txt` and covered by SLSA build provenance attestations.
-3. **In-bundle compliance files:** Every standalone `.tar.gz` and every npm platform `.tgz` ships `LICENSE-MIT`, `LICENSE-APACHE`, `COPYING.GPL-3.0`, `NOTICE`, `LAST_BUILD_INFO.txt`, `build-last.sh`, and `README.md`.
+1. **Exact pinned source + auditable Win32 patches:** Built from upstream [`mcfrith/last`](https://gitlab.com/mcfrith/last) `v1655` (commit `74853097e479949c45736906b87b1ec9b1bd14a2`) plus two minimal `#ifdef _WIN32`-guarded patches under `scripts/patches/last-1655/` (`0001-win32-filemap.patch`, `0002-win32-binary-stdout.patch`, zero codegen change on Linux/macOS) with GPLv3 Section 5(a) notices.
+2. **Unified peer-hosted Corresponding Source:** Every GitHub Release attaches `last-1655-source.tar.gz` (unified source for all 5 platforms including `synten-patches/`), `last-1655-source.tar.gz.sha256`, and `build-last.sh` alongside the binary archives, all verified inside `SHA256SUMS.txt` and covered by SLSA build provenance attestations.
+3. **In-bundle compliance files:** Every standalone `.tar.gz`/`.zip` and every npm platform `.tgz` ships `LICENSE-MIT`, `LICENSE-APACHE`, `COPYING.GPL-3.0`, `NOTICE`, `LAST_BUILD_INFO.txt`, `build-last.sh`, and `README.md`.
 4. **Offline source rebuild verification:** Any user can rebuild `lastdb` and `lastal` offline directly from the published source tarball:
 
    ```bash

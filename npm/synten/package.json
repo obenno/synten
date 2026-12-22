@@ -39,7 +39,8 @@
     "synten-linux-x64": "0.1.0",
     "synten-linux-arm64": "0.1.0",
     "synten-darwin-x64": "0.1.0",
-    "synten-darwin-arm64": "0.1.0"
+    "synten-darwin-arm64": "0.1.0",
+    "synten-win32-x64": "0.1.0"
   },
   "scripts": {
     "test": "node --test test/*.test.mjs"

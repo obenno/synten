@@ -85,7 +85,12 @@ pub fn default_cpus() -> usize {
 
 /// Guards relative paths beginning with `-` by prefixing `./` so upstream LAST's `getopt`
 /// parser cannot misinterpret a filename or cache prefix as an option flag or stdin `-`.
+/// On Windows, also strips `\\?\` when the equivalent short path is safe for MinGW/CRT.
 fn safe_cli_path(path: &Path) -> Cow<'_, Path> {
+    #[cfg(windows)]
+    if let Some(stripped) = path.to_str().and_then(strip_windows_verbatim_str) {
+        return Cow::Owned(PathBuf::from(stripped));
+    }
     if path.is_relative() && path.as_os_str().as_encoded_bytes().starts_with(b"-") {
         Cow::Owned(Path::new(".").join(path))
     } else {
@@ -487,6 +492,7 @@ fn find_binary_in_explicit_dir(
     dir: &Path,
     source_label: &str,
 ) -> Result<PathBuf, AlignError> {
+    let dir = normalize_executable_dir(dir.to_path_buf());
     let filename = binary_filename(name);
     let candidate = dir.join(&filename);
     if !candidate.exists() {
@@ -499,6 +505,66 @@ fn find_binary_in_explicit_dir(
     Ok(candidate)
 }
 
+/// Strips Windows verbatim path prefixes (`\\?\C:\...` -> `C:\...`, `\\?\UNC\srv\sh` -> `\\srv\sh`)
+/// when handing canonicalized paths to external C/MinGW subprocesses (`lastdb.exe`/`lastal.exe`)
+/// whose CRT file APIs may reject `\\?\` prefixes. Keep paths whose Win32 meaning would change.
+#[cfg(any(windows, test))]
+fn strip_windows_verbatim_str(raw: &str) -> Option<String> {
+    let stripped = if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        if unc.is_empty() {
+            return None;
+        }
+        format!(r"\\{unc}")
+    } else {
+        let rest = raw.strip_prefix(r"\\?\")?;
+        let bytes = rest.as_bytes();
+        if bytes.len() < 3
+            || !bytes[0].is_ascii_alphabetic()
+            || bytes[1] != b':'
+            || !matches!(bytes[2], b'\\' | b'/')
+        {
+            return None;
+        }
+        rest.to_owned()
+    };
+    if stripped.len() >= 248 {
+        return None;
+    }
+    // Check raw components before Path can normalize `.` or `..`. DOS device
+    // names remain reserved with extensions and even superscript port digits.
+    for part in stripped.split(['\\', '/']) {
+        if part.ends_with(['.', ' ']) {
+            return None;
+        }
+        let stem = part
+            .split(['.', ':'])
+            .next()?
+            .trim_end_matches(' ')
+            .to_ascii_uppercase();
+        let port = stem
+            .strip_prefix("COM")
+            .or_else(|| stem.strip_prefix("LPT"));
+        if matches!(
+            stem.as_str(),
+            "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+        ) || matches!(
+            port,
+            Some("1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³")
+        ) {
+            return None;
+        }
+    }
+    Some(stripped)
+}
+
+fn normalize_executable_dir(path: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    if let Some(stripped) = path.to_str().and_then(strip_windows_verbatim_str) {
+        return PathBuf::from(stripped);
+    }
+    path
+}
+
 fn find_sibling_binaries(current_exe: Option<&Path>) -> Option<(PathBuf, PathBuf)> {
     let exe = current_exe?;
     let lastdb_name = binary_filename("lastdb");
@@ -508,13 +574,14 @@ fn find_sibling_binaries(current_exe: Option<&Path>) -> Option<(PathBuf, PathBuf
     if let Ok(canon) = fs::canonicalize(exe) {
         if let Some(parent) = canon.parent() {
             if !parent.as_os_str().is_empty() {
-                dirs_to_check.push(parent.to_path_buf());
+                dirs_to_check.push(normalize_executable_dir(parent.to_path_buf()));
             }
         }
     }
     if let Some(parent) = exe.parent() {
-        if !parent.as_os_str().is_empty() && !dirs_to_check.iter().any(|d| d == parent) {
-            dirs_to_check.push(parent.to_path_buf());
+        let normalized = normalize_executable_dir(parent.to_path_buf());
+        if !normalized.as_os_str().is_empty() && !dirs_to_check.iter().any(|d| d == &normalized) {
+            dirs_to_check.push(normalized);
         }
     }
 
@@ -538,7 +605,7 @@ fn find_binary_in_path(
             if entry.as_os_str().is_empty() {
                 continue;
             }
-            let candidate = entry.join(&filename);
+            let candidate = normalize_executable_dir(entry).join(&filename);
             if is_executable_candidate(&candidate) {
                 return Ok(candidate);
             }
@@ -1417,10 +1484,13 @@ fn push_json_kv_str_array(out: &mut String, key: &str, values: &[String], traili
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::time::Instant;
 
+    #[cfg(unix)]
     struct FailingWriter;
 
+    #[cfg(unix)]
     impl Write for FailingWriter {
         fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
             Err(io::Error::other("simulated disk full (ENOSPC)"))
@@ -1454,6 +1524,115 @@ mod tests {
             safe_cli_path(Path::new("/tmp/-spA.pep")).as_ref(),
             Path::new("/tmp/-spA.pep")
         );
+    }
+
+    #[test]
+    fn strip_windows_verbatim_str_handles_drive_unc_and_device_paths() {
+        assert_eq!(
+            strip_windows_verbatim_str(r"\\?\C:\Users\bio\bin\lastdb.exe").as_deref(),
+            Some(r"C:\Users\bio\bin\lastdb.exe")
+        );
+        assert_eq!(
+            strip_windows_verbatim_str(r"\\?\UNC\fileserver\share\bin").as_deref(),
+            Some(r"\\fileserver\share\bin")
+        );
+        assert_eq!(
+            strip_windows_verbatim_str(r"\\?\Volume{1234-5678}\bin"),
+            None
+        );
+        assert_eq!(strip_windows_verbatim_str(r"C:\Users\bio\bin"), None);
+        assert_eq!(strip_windows_verbatim_str("/usr/local/bin"), None);
+    }
+
+    #[test]
+    fn strip_windows_verbatim_str_preserves_paths_win32_would_reinterpret() {
+        for prefix in [r"\\?\C:\", r"\\?\UNC\server\share\"] {
+            for suffix in [
+                "NUL.pep",
+                r"con\bin",
+                "Aux.txt",
+                "PrN .cds",
+                "CoM1.fa",
+                "lpT9",
+                "COM²",
+                r"foo.\bin",
+                "bar ",
+                r".\bin",
+                r"dir\..\bin",
+            ] {
+                let path = format!("{prefix}{suffix}");
+                assert_eq!(strip_windows_verbatim_str(&path), None, "{path}");
+            }
+        }
+        assert_eq!(
+            strip_windows_verbatim_str(r"\\?\C:\data sets\com10\null.pep").as_deref(),
+            Some(r"C:\data sets\com10\null.pep")
+        );
+        assert_eq!(
+            strip_windows_verbatim_str(&format!(r"\\?\C:\{}", "a".repeat(245))),
+            None
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn path_lookup_strips_only_short_verbatim_directories() {
+        let temp = tempfile::tempdir().unwrap();
+        let short = fs::canonicalize(temp.path()).unwrap();
+        assert!(short.to_string_lossy().starts_with(r"\\?\"));
+        let long = short.join("a".repeat(125)).join("b".repeat(125));
+        fs::create_dir_all(&long).unwrap();
+        fs::write(short.join("lastdb.exe"), b"stub").unwrap();
+        fs::write(long.join("lastal.exe"), b"stub").unwrap();
+
+        let path = env::join_paths([&short, &long]).unwrap();
+        let (db, al) = resolve_last_binary_paths(None, None, None, Some(&path)).unwrap();
+        assert!(!db.to_string_lossy().starts_with(r"\\?\"));
+        assert_eq!(fs::canonicalize(db).unwrap(), short.join("lastdb.exe"));
+        assert_eq!(al, long.join("lastal.exe"));
+    }
+
+    #[test]
+    fn find_sibling_binaries_discovers_platform_named_executables() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let bin_dir = dir.path().join("bundle_bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+
+        let make_exec = |p: &Path| {
+            fs::write(p, b"stub").unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mut perms = fs::metadata(p).unwrap().permissions();
+                perms.set_mode(0o755);
+                fs::set_permissions(p, perms).unwrap();
+            }
+        };
+
+        let exe = bin_dir.join(binary_filename("synten"));
+        let lastdb = bin_dir.join(binary_filename("lastdb"));
+        let lastal = bin_dir.join(binary_filename("lastal"));
+        make_exec(&exe);
+        make_exec(&lastdb);
+        make_exec(&lastal);
+
+        let (found_db, found_al) =
+            find_sibling_binaries(Some(&exe)).expect("should discover sibling LAST binaries");
+        assert_eq!(
+            found_db.file_name().and_then(OsStr::to_str),
+            Some(binary_filename("lastdb").as_str())
+        );
+        assert_eq!(
+            found_al.file_name().and_then(OsStr::to_str),
+            Some(binary_filename("lastal").as_str())
+        );
+        #[cfg(windows)]
+        {
+            assert!(
+                !found_db.to_string_lossy().starts_with(r"\\?\"),
+                "Windows sibling path should strip short verbatim prefix: {found_db:?}"
+            );
+        }
     }
 
     #[cfg(unix)]

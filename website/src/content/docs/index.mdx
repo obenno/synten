@@ -20,7 +20,7 @@ import { Card, CardGrid } from "@astrojs/starlight/components";
 
 ## Why synten
 
-`synten` is a native Rust reimplementation of the Python `jcvi.compara` (MCscan) synteny module, published as a standalone CLI via **GitHub Releases** and via **npm** (`npx synten`), while invoking unmodified upstream LAST (`lastdb` and `lastal`) as external subprocesses for live sequence alignment.
+`synten` is a native Rust reimplementation of the Python `jcvi.compara` (MCscan) synteny module, published as a standalone CLI via **GitHub Releases** and via **npm** (`npx synten`), while invoking upstream LAST (`lastdb` and `lastal`) as external subprocesses for live sequence alignment.
 
 <CardGrid>
   <Card title="Byte-exact JCVI MCscan parity" icon="approve-check-circle">
@@ -33,10 +33,10 @@ import { Card, CardGrid } from "@astrojs/starlight/components";
     All downstream synteny stages (`blastfilter`, `scan`, `liftover`, `quota`, `mcscan`, `cscore`, `screen`, `simple`, `depth`, `summary`) run directly on `.last`, `.last.zst`, or `.last.gz` files with zero external LAST binaries installed.
   </Card>
   <Card title="Published via npm & GitHub Releases" icon="document">
-    Install via `npx synten` / `npm install -g synten` or standalone Linux/macOS `.tar.gz` archives shipping pinned LAST `v1655` (`GPL-3.0-or-later`) with peer-hosted Corresponding Source, or build pure-Rust `MIT OR Apache-2.0` from Git with Cargo.
+    Install via `npx synten` / `npm install -g synten` or standalone Linux/macOS `.tar.gz` and Windows x64 `.zip` (`v0.2.0+`) archives shipping pinned LAST `v1655` (`GPL-3.0-or-later`) with unified peer-hosted Corresponding Source, or build pure-Rust `MIT OR Apache-2.0` from Git with Cargo.
   </Card>
 </CardGrid>
 
 ## Attribution
 
-`synten` is an independent Rust reimplementation whose algorithms, CLI design, and parity verification reference the Python [JCVI / MCscan (`tanghaibao/jcvi`)](https://github.com/tanghaibao/jcvi) comparative-genomics toolkit (Haibao Tang et al., `BSD-2-Clause`, *iMeta* 2024) and `QUOTA-ALIGN` (*BMC Bioinformatics* 2011). Live sequence alignment invokes unmodified upstream [LAST (`mcfrith/last`)](https://gitlab.com/mcfrith/last) (`GPL-3.0-or-later`, Martin C. Frith et al., *Genome Research* 2011) as external executables. See [Overview & Scope](/synten/getting-started/overview/#attribution-and-upstream-credits) and [Citations and specifications](/synten/reference/formats/#citations-and-specifications) for full citations and license details.
+`synten` is an independent Rust reimplementation whose algorithms, CLI design, and parity verification reference the Python [JCVI / MCscan (`tanghaibao/jcvi`)](https://github.com/tanghaibao/jcvi) comparative-genomics toolkit (Haibao Tang et al., `BSD-2-Clause`, *iMeta* 2024) and `QUOTA-ALIGN` (*BMC Bioinformatics* 2011). Live sequence alignment invokes upstream [LAST (`mcfrith/last`)](https://gitlab.com/mcfrith/last) (`GPL-3.0-or-later`, Martin C. Frith et al., *Genome Research* 2011) as external executables. See [Overview & Scope](/synten/getting-started/overview/#attribution-and-upstream-credits) and [Citations and specifications](/synten/reference/formats/#citations-and-specifications) for full citations and license details.

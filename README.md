@@ -10,9 +10,9 @@ A native Rust reimplementation of JCVI's `MCscan` (`jcvi.compara`) comparative-g
 
 ## Installation
 
-`synten` is published via **npm** and **GitHub Releases** (standalone CLI archives) for Linux and macOS (`x64`, `arm64`), and can also be built pure-Rust from source via Cargo.
+`synten` is published via **npm** and **GitHub Releases** (standalone CLI archives) for Linux (`x64`, `arm64`), macOS (`x64`, `arm64`), and Windows (`x64`, starting in `v0.2.0`), and can also be built pure-Rust from source via Cargo.
 
-### 1. npm (Linux & macOS)
+### 1. npm (Linux, macOS & Windows x64)
 
 Run directly via `npx` or install globally:
 
@@ -23,18 +23,25 @@ npm install -g synten
 synten --version
 ```
 
-The top-level `synten` npm package is a thin launcher that delegates to a platform-specific optional package bundling `synten`, `lastdb`, and `lastal` for Linux (`x64`, `arm64`) and macOS (`x64`, `arm64`) with zero install-time network downloads.
+The top-level `synten` npm package is a thin launcher that delegates to a platform-specific optional package bundling `synten`, `lastdb`, and `lastal` for Linux (`x64`, `arm64`), macOS (`x64`, `arm64`), and Windows (`x64`) with zero install-time network downloads.
 
-### 2. Standalone CLI Archives (GitHub Releases — Linux & macOS)
+### 2. Standalone CLI Archives (GitHub Releases — Linux, macOS & Windows x64)
 
-Download the archive for your platform (`x86_64` or `arm64`) from [GitHub Releases](https://github.com/obenno/synten/releases) and extract it:
+Download the archive for your platform from [GitHub Releases](https://github.com/obenno/synten/releases) and extract it:
 
 ```bash
+# Linux / macOS
 tar -xzf synten-<version>-<target>.tar.gz
 ./synten-<version>-<target>/bin/synten --version
 ```
 
-Each Linux/macOS archive ships `bin/synten` alongside bundled upstream `bin/lastdb` and `bin/lastal` (v1655, `GPL-3.0-or-later`). `synten` automatically discovers sibling `lastdb`/`lastal` executables beside the `synten` binary without modifying `PATH`.
+```powershell
+# Windows x64 (PowerShell)
+Expand-Archive synten-<version>-x86_64-pc-windows-msvc.zip -DestinationPath .
+.\synten-<version>-x86_64-pc-windows-msvc\bin\synten.exe --version
+```
+
+Each archive ships `bin/synten[.exe]` alongside bundled `bin/lastdb[.exe]` and `bin/lastal[.exe]` (LAST v1655, `GPL-3.0-or-later`) with zero external runtime dependencies. `synten` automatically discovers sibling `lastdb`/`lastal` executables beside the `synten` binary without modifying `PATH`.
 
 ### 3. Build from Source with Cargo (Pure Rust — External LAST)
 
@@ -46,9 +53,10 @@ cargo install --git https://github.com/obenno/synten.git --locked
 
 For **live alignment mode**, install upstream LAST (`lastdb` and `lastal`, e.g., v1655) and make it discoverable via `PATH`, `SYNTEN_LAST_DIR`, or `--last-dir <DIR>`. **Offline saved-hit mode** works immediately with zero external binaries.
 
-### Windows Note
+### Windows SmartScreen & ARM64 Note
 
-Bundled native `lastdb` / `lastal` executables target Linux and macOS first. On Windows, run `synten` via **WSL** (Linux standalone archive or npm package) or build `synten` from source with Cargo and provide an external LAST installation via `--last-dir` / `SYNTEN_LAST_DIR` / `PATH` (or run offline saved-hit workflows directly).
+- **Windows x64 native bundles** ship unsigned `.exe` binaries verified via `SHA256SUMS.txt` and SLSA provenance (`gh release verify`). If a browser-downloaded `.zip` triggers Windows SmartScreen, unblock the extracted folder in PowerShell (`Get-ChildItem -Recurse .\synten-<version>-x86_64-pc-windows-msvc | Unblock-File`).
+- **Windows ARM64** can run the `x64` bundle via Prism emulation, run the Linux archive inside WSL2, or compile pure-Rust `synten` via Cargo.
 
 ---
 

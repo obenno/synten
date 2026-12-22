@@ -1,12 +1,14 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 import {
+  ALL_NPM_PACKAGES,
   PLATFORM_SLUGS,
   checkNpmMonotonicity,
   compareSemver,
@@ -17,6 +19,7 @@ import {
   verifyCrateFileList,
   verifyLinuxElfPortability,
   verifyVersionSsot,
+  verifyWindowsPeImports,
 } from "../../../scripts/release/release-lib.mjs";
 import { bumpRepoVersion } from "../../../scripts/bump-version.mjs";
 
@@ -184,15 +187,19 @@ test("release.yml enforces split retry-safe job DAG, environment isolation, OIDC
     "prepare",
     "build",
     "stage",
-    "publish-npm",
     "publish-release",
+    "publish-npm",
   ]);
 
   // Verify dependency DAG
   assert.match(jobs.build, /needs:\s*\[prepare\]/);
   assert.match(jobs.stage, /needs:\s*\[prepare,\s*build\]/);
-  assert.match(jobs["publish-npm"], /needs:\s*\[prepare,\s*stage\]/);
-  assert.match(jobs["publish-release"], /needs:\s*\[prepare,\s*stage,\s*publish-npm\]/);
+  assert.match(jobs["publish-release"], /needs:\s*\[prepare,\s*stage\]/);
+  assert.match(jobs["publish-release"], /^    if: needs\.prepare\.outputs\.should_publish == 'true'$/m);
+  assert.doesNotMatch(jobs["publish-release"], /needs\.publish-npm|npm view|always\(\)/);
+  assert.match(jobs["publish-npm"], /needs:\s*\[prepare,\s*stage,\s*publish-release\]/);
+  assert.match(jobs["publish-npm"], /^    if: needs\.prepare\.outputs\.should_publish_npm == 'true'$/m);
+  assert.doesNotMatch(jobs["publish-npm"], /always\(\)|continue-on-error|gh release/);
 
   // Protected environments ONLY on publish jobs (never on prepare/build/stage)
   for (const nonPub of ["prepare", "build", "stage"]) {
@@ -205,23 +212,34 @@ test("release.yml enforces split retry-safe job DAG, environment isolation, OIDC
   assert.match(jobs["publish-npm"], /name:\s*npm-publish/);
   assert.match(jobs["publish-release"], /name:\s*release/);
 
-  // Build artifact hygiene + explicit ./ tarball dry-run path
+  // Build artifact hygiene + explicit ./ tarball dry-run path + Windows x64 leg
   assert.match(jobs.build, /compression-level:\s*0/);
   assert.match(jobs.build, /if-no-files-found:\s*error/);
   assert.match(jobs.build, /npm publish "\.\/dist\/\$\{plat_tgz\}"/);
   assert.match(jobs.build, /npm publish "\.\/dist\/\$\{main_tgz\}"/);
   assert.match(jobs.build, /verify-crate-clean/);
   assert.match(jobs.build, /verify-binaries/);
+  assert.match(jobs.build, /target:\s*x86_64-pc-windows-msvc/);
+  assert.match(jobs.build, /os:\s*windows-2025/);
+  assert.match(jobs.build, /platform_slug:\s*win32-x64/);
+  assert.match(jobs.build, /msys2\/setup-msys2@[0-9a-f]{40}/);
+  assert.match(jobs.build, /target-feature=\+crt-static/);
+  assert.match(jobs.build, /SYNTEN_REQUIRE_WIN32_RESOURCE=1/);
 
-  // Stage SLSA attestation + draft-first release + GH_REPO without checkout
+  // Stage SLSA attestation + draft-first release + GH_REPO without checkout + Windows .zip
   assert.match(jobs.stage, /actions\/attest-build-provenance@[0-9a-f]{40}/);
   assert.match(jobs.stage, /subject-checksums:\s*dist\/SHA256SUMS\.txt/);
   assert.match(jobs.stage, /--draft/);
+  assert.match(jobs.stage, /refusing to mutate published release/);
+  assert.match(jobs.stage, /name: synten-release-bundle-\$\{\{ github\.run_id \}\}[\s\S]*retention-days: 7/);
   assert.match(jobs.stage, /GH_REPO:\s*\$\{\{\s*github\.repository\s*\}\}/);
+  assert.match(jobs.stage, /x86_64-pc-windows-msvc\.zip/);
+  assert.match(jobs.stage, /win32-x64/);
 
   // Publish npm OIDC (id-token: write, Node 24, no ambient NODE_AUTH_TOKEN)
   assert.match(jobs["publish-npm"], /id-token:\s*write/);
   assert.match(jobs["publish-npm"], /node-version:\s*"24"/);
+  assert.match(jobs["publish-npm"], /--expected-sums-sha256 "\$\{EXPECTED_SUMS_SHA256\}"/);
   assert.doesNotMatch(jobs["publish-npm"], /NODE_AUTH_TOKEN:/);
 
   // Publish release flips draft live with channel-aware --prerelease / --latest flags + GH_REPO
@@ -230,14 +248,140 @@ test("release.yml enforces split retry-safe job DAG, environment isolation, OIDC
   assert.match(jobs["publish-release"], /gh release edit "\$\{TAG\}" --draft=false --prerelease=false --latest/);
 });
 
-test("ci.yml includes workflow_dispatch and Dependabot updates github-actions on dev", () => {
+test("release.yml builds once offline from the primary export and checksums all GPL source assets", (t) => {
+  const { build, stage } = extractWorkflowJobs(fs.readFileSync(RELEASE_YML, "utf8"));
+  const primary = extractRunBodies(build).find(({ body }) => body.includes("--source-tarball-out"));
+  assert.match(build, /if: matrix\.primary == 'true'\s+shell: bash\s+run: \|\s+set -euo pipefail\s+scripts\/build-last\.sh --source-tarball-out/);
+  assert.match(build, /runner\.os != 'Windows' && matrix\.primary != 'true'/);
+  assert.match(primary.body, /--source-tarball-out dist\/last-1655-source\.tar\.gz\s+\(cd dist && sha256sum -c last-1655-source\.tar\.gz\.sha256\)/);
+  assert.match(primary.body, /--source-tarball dist\/last-1655-source\.tar\.gz \\\s+--out-dir "\$\{RUNNER_TEMP\}\/last-dist"/);
+  assert.equal(primary.body.match(/--out-dir/g).length, 1);
+  for (const asset of ["last-1655-source.tar.gz", "last-1655-source.tar.gz.sha256"]) {
+    assert.ok(build.includes(`cmp dist/${asset} "\${RUNNER_TEMP}/last-dist/${asset}"`));
+  }
+
+  // Run the workflow's aggregate checksum command on a minimal release inventory.
+  const dir = makeTempDir(t);
+  const files = ["synten-test.tar.gz", "synten-test.zip", "synten-test.tgz",
+    "last-1655-source.tar.gz", "last-1655-source.tar.gz.sha256", "build-last.sh"];
+  for (const file of files) fs.writeFileSync(path.join(dir, file), file);
+  const line = stage.split("\n").find((s) => s.includes("> SHA256SUMS.txt"));
+  assert.ok(line);
+  const res = spawnSync("bash", ["-c", line], { cwd: dir, encoding: "utf8" });
+  assert.equal(res.status, 0, res.stderr);
+  const sums = fs.readFileSync(path.join(dir, "SHA256SUMS.txt"), "utf8").trim().split("\n");
+  assert.deepEqual(sums.map((s) => s.split("  ")[1]).sort(), files.sort());
+});
+
+test("every npm attempt requires anonymous, matching source downloads for the exact GitHub tag", (t) => {
+  const npm = extractWorkflowJobs(fs.readFileSync(RELEASE_YML, "utf8"))["publish-npm"];
+  const steps = npm.split(/^      - name: /m);
+  const gate = steps.findIndex((step) => step.includes("curl --disable"));
+  assert.match(steps[gate - 1], /actions\/download-artifact@[\s\S]*needs\.stage\.outputs\.bundle_artifact/);
+  assert.match(steps[gate], /TAG: \$\{\{ needs\.prepare\.outputs\.tag \}\}/);
+  assert.match(steps[gate], /EXPECTED_SUMS_SHA256: \$\{\{ needs\.stage\.outputs\.sha256sums_digest \}\}/);
+  assert.doesNotMatch(steps[gate], /if:|secrets\.|token|authorization/i);
+  assert.match(steps[gate + 1], /NPM_BOOTSTRAP_TOKEN:[\s\S]*release-lib\.mjs publish-npm/);
+  const [{ body }] = extractRunBodies(steps[gate]);
+
+  const dir = makeTempDir(t);
+  const assets = ["last-1655-source.tar.gz", "last-1655-source.tar.gz.sha256", "build-last.sh"];
+  const sha = (value) => createHash("sha256").update(value).digest("hex");
+  const records = [...assets, "synten-test.tgz"].map((file) => `${sha(file)}  ${file}\n`);
+  const sums = records.join("");
+  const manifest = path.join(dir, "dist", "SHA256SUMS.txt");
+  const requests = path.join(dir, "requests");
+  fs.mkdirSync(path.dirname(manifest));
+  for (const file of assets) fs.writeFileSync(path.join(dir, file), file);
+  fs.writeFileSync(path.join(dir, "curl"), `#!/bin/bash
+set -eu
+[[ -z "\${GH_TOKEN:-}\${GITHUB_TOKEN:-}\${NPM_BOOTSTRAP_TOKEN:-}\${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}" ]]
+root="\${0%/*}"
+printf '%s\\n' "$*" >> "$root/requests"
+while [[ "$1" != --output ]]; do shift; done
+file="$root/\${3##*/}"
+[[ -f "$file" ]] || exit 22
+cp "$file" "$2"
+`, { mode: 0o755 });
+
+  function run(text = sums, digest = sha(text)) {
+    fs.writeFileSync(manifest, text);
+    const result = spawnSync("bash", ["-c", body], {
+      cwd: dir, encoding: "utf8",
+      env: {
+        PATH: `${dir}:${process.env.PATH}`, TMPDIR: dir,
+        GITHUB_REPOSITORY: "owner/project", TAG: "v0.2.0-rc.1", EXPECTED_SUMS_SHA256: digest,
+        GH_TOKEN: "fake", GITHUB_TOKEN: "fake", NPM_BOOTSTRAP_TOKEN: "fake", ACTIONS_ID_TOKEN_REQUEST_TOKEN: "fake",
+      },
+    });
+    assert.equal(fs.readFileSync(manifest, "utf8"), text);
+    return result;
+  }
+
+  assert.notEqual(run(sums, "").status, 0);
+  assert.notEqual(run(sums, sha("wrong manifest")).status, 0);
+  assert.notEqual(run(records.slice(1).join("")).status, 0);
+  assert.notEqual(run(sums + records[0]).status, 0);
+  assert.equal(fs.existsSync(requests), false);
+
+  const ok = run();
+  assert.equal(ok.status, 0, ok.stderr);
+  const calls = fs.readFileSync(requests, "utf8").trim().split("\n");
+  assert.deepEqual(calls.map((call) => call.split(" ").at(-1)),
+    assets.map((file) => `https://github.com/owner/project/releases/download/v0.2.0-rc.1/${file}`));
+  for (const call of calls) {
+    assert.match(call, /^--disable --fail --location --silent --show-error --proto =https --proto-redir =https /);
+    assert.match(call, /--max-time [1-9]\d* --retry [1-9]\d* --retry-all-errors --retry-max-time [1-9]\d* --output /);
+  }
+
+  // Retry with the same staged digest after a public asset changes or becomes inaccessible.
+  for (const file of assets) {
+    fs.writeFileSync(path.join(dir, file), "changed");
+    assert.notEqual(run().status, 0, file);
+    fs.writeFileSync(path.join(dir, file), file);
+  }
+  fs.rmSync(path.join(dir, assets[0]));
+  assert.equal(run().status, 22);
+});
+
+test("ci.yml includes workflow_dispatch, Windows (stable), SYNTEN_REQUIRE_WIN32_RESOURCE, and Dependabot updates github-actions on dev", () => {
   const ciYaml = fs.readFileSync(CI_YML, "utf8");
+  const ciJobs = extractWorkflowJobs(ciYaml);
   assert.match(ciYaml, /^\s+workflow_dispatch:/m);
   assert.match(ciYaml, /bump-version\.mjs --check/);
+  assert.match(ciYaml, /name:\s*Windows \(stable\)/);
+  assert.match(ciYaml, /os:\s*windows-2025/);
+  assert.match(ciJobs.check, /^\s+SYNTEN_REQUIRE_WIN32_RESOURCE:\s*"?1"?\s*$/m);
+  assert.match(ciYaml, /if: runner\.os == 'Windows'\s+shell: bash\s+run: node --test --test-name-pattern='\^CLI launcher resolves bundled platform package' npm\/synten\/test\/launcher\.test\.mjs/);
 
   const depYaml = fs.readFileSync(DEPENDABOT_YML, "utf8");
   assert.match(depYaml, /package-ecosystem:\s*"github-actions"/);
   assert.match(depYaml, /target-branch:\s*"dev"/);
+});
+
+test("all 5 npm platform READMEs document git Cargo install and GPLv3 Sections 5(a) and 6(d)", () => {
+  assert.equal(PLATFORM_SLUGS.length, 5);
+  for (const slug of PLATFORM_SLUGS) {
+    const readme = fs.readFileSync(
+      path.join(REPO_ROOT, "npm", "platforms", slug, "README.md"),
+      "utf8",
+    );
+    assert.match(
+      readme,
+      /cargo install --git https:\/\/github\.com\/obenno\/synten\.git --locked/,
+      `${slug} README must document git Cargo install`,
+    );
+    assert.doesNotMatch(
+      readme,
+      /\bcargo install synten\b/,
+      `${slug} README must not reference unpublished crates.io install`,
+    );
+    assert.match(
+      readme,
+      /GPLv3 Sections 5\(a\) and 6\(d\)/,
+      `${slug} README must cite GPLv3 Sections 5(a) and 6(d)`,
+    );
+  }
 });
 
 test("Linux npm platform manifests declare libc: [glibc]", () => {
@@ -309,6 +453,14 @@ test("parseReleaseRef supports dry-run workflow_dispatch and rejects adversarial
   assert.equal(dry.shouldPublishNpm, false);
   assert.equal(dry.enforceSsot, true);
 
+  const tag = { ref: "refs/tags/v0.2.0", eventName: "workflow_dispatch" };
+  const rehearsal = parseReleaseRef({ ...tag, inputDryRun: true });
+  assert.equal(rehearsal.shouldPublish, false);
+  assert.equal(rehearsal.shouldPublishNpm, false);
+  const githubOnly = parseReleaseRef({ ...tag, inputDryRun: false, inputSkipNpm: true });
+  assert.equal(githubOnly.shouldPublish, true);
+  assert.equal(githubOnly.shouldPublishNpm, false);
+
   // Case-sensitive tag rejection (GitHub Actions == is case-insensitive!)
   assert.throws(
     () => parseReleaseRef({ ref: "refs/tags/V0.2.0", eventName: "push" }),
@@ -371,14 +523,16 @@ test("repository currently satisfies Version SSOT and bump-version.mjs --check p
 test("bumpRepoVersion updates all tracked manifests in lockstep and detects drift", (t) => {
   const dir = makeTempDir(t);
   stageManifestRepo(dir);
+  bumpRepoVersion(dir, "0.1.0");
 
   // --dry-run does not mutate files
   const dry = bumpRepoVersion(dir, "0.2.0-rc.1", { dryRun: true });
-  assert.equal(dry.changed.length, 8);
-  assert.equal(readCargoVersion(path.join(dir, "Cargo.toml")), readCargoVersion(path.join(REPO_ROOT, "Cargo.toml")));
+  assert.equal(dry.changed.length, 9);
+  assert.equal(verifyVersionSsot(dir, "0.1.0").ok, true);
 
-  // Real bump updates Cargo.toml, Cargo.lock, npm/synten, and all 4 platform packages
+  // Real bump updates Cargo.toml, Cargo.lock, npm/synten, all 5 platform packages, and website/package.json
   const applied = bumpRepoVersion(dir, "0.2.0-rc.1");
+  assert.deepEqual(applied.changed, dry.changed);
   assert.equal(applied.version, "0.2.0-rc.1");
   assert.equal(applied.channel, "rc");
   assert.equal(verifyVersionSsot(dir, "0.2.0-rc.1").ok, true);
@@ -449,6 +603,107 @@ test("checkNpmMonotonicity allows new/newer versions and blocks duplicates or st
   );
 });
 
+// Run the actual release CLI with only fixture executables on PATH. A regression
+// in visibility polling must fail quickly, without ever reaching a real registry.
+function stageNpmRelease(t, version, npmStub) {
+  const dir = makeTempDir(t);
+  stageManifestRepo(dir);
+  bumpRepoVersion(dir, version);
+  const bin = path.join(dir, "scripts", "release");
+  const cli = path.join(bin, "release-lib.mjs");
+  fs.mkdirSync(bin, { recursive: true });
+  fs.copyFileSync(path.join(REPO_ROOT, "scripts/release/release-lib.mjs"), cli);
+  fs.writeFileSync(path.join(bin, "npm"), `#!/bin/bash\nset -eu\n${npmStub}`, { mode: 0o755 });
+  const run = (args, env = {}) => spawnSync(process.execPath, [cli, ...args], {
+    cwd: dir, encoding: "utf8", timeout: 4000,
+    env: {
+      PATH: bin, VERSION: version, GITHUB_EVENT_NAME: "push",
+      GITHUB_REF: `refs/tags/v${version}`, GITHUB_SHA: "fixture", ...env,
+    },
+  });
+  return { dir, bin, run };
+}
+
+test("prerelease-only npm packages: prepare detects Windows duplicates, first publish is visible and retry skips all", (t) => {
+  const version = "0.2.0-rc.1";
+  const { dir, bin, run } = stageNpmRelease(t, version, `
+if [[ $1 == publish ]]; then
+  name=\${2#./}
+  name=\${name%-$VERSION.tgz}
+  [[ $5 == --tag && $6 == next && ! -f $name.published ]]
+  echo "$name" >> publishes
+  : > "$name.published"
+  exit 0
+fi
+[[ $1 == view && $4 == --json && $5 == --prefer-online ]]
+[[ $2 == *@* ]] || exit 0  # no latest: bare npm view succeeds with empty stdout
+name=\${2%@*}
+if [[ $2 != "$name@$VERSION" || ! -f $name.published ]]; then
+  echo E404 >&2
+  exit 1
+fi
+case "$3" in
+  version) printf '"%s"\\n' "$VERSION" ;;
+  dist-tags) echo "$TAGS" ;;
+  *) exit 2 ;;
+esac
+`);
+  const sha256sum = spawnSync("sh", ["-c", "command -v sha256sum"], { encoding: "utf8" });
+  assert.equal(sha256sum.status, 0, sha256sum.stderr);
+  fs.symlinkSync(sha256sum.stdout.trim(), path.join(bin, "sha256sum"));
+  const sums = ALL_NPM_PACKAGES.map((name) => {
+    const file = `${name}-${version}.tgz`;
+    fs.writeFileSync(path.join(dir, file), name);
+    return `${createHash("sha256").update(name).digest("hex")}  ${file}\n`;
+  }).join("");
+  fs.writeFileSync(path.join(dir, "SHA256SUMS.txt"), sums);
+
+  const ready = run(["prepare"]);
+  assert.equal(ready.status, 0, ready.stderr);
+  const windows = path.join(dir, "synten-win32-x64.published");
+  fs.writeFileSync(windows, "");
+  const duplicate = run(["prepare"]);
+  assert.equal(duplicate.status, 1);
+  assert.match(duplicate.stderr, /synten-win32-x64@0\.2\.0-rc\.1" is already published/);
+  fs.unlinkSync(windows);
+
+  const publish = (tags = { next: version }) => run([
+    "publish-npm", "--dist-dir", dir, "--version", version, "--channel", "rc", "--npm-tag", "next",
+  ], { TAGS: JSON.stringify(tags) });
+  const first = publish();
+  assert.equal(first.status, 0, first.stderr);
+  assert.match(first.stdout, /Confirmed synten-win32-x64@0\.2\.0-rc\.1 is visible on npm \(attempt 1\/[\s\S]*Publishing synten@/);
+  const retry = publish();
+  assert.equal(retry.status, 0, retry.stderr);
+  assert.match(retry.stdout, /Skipping synten-win32-x64@0\.2\.0-rc\.1/);
+  const wrongTag = publish({ beta: version });
+  assert.equal(wrongTag.status, 1);
+  assert.match(wrongTag.stderr, /dist-tag "next"/);
+  const overwritten = publish({ next: version, latest: version });
+  assert.equal(overwritten.status, 1);
+  assert.match(overwritten.stderr, /overwrote "latest"/);
+  assert.deepEqual(fs.readFileSync(path.join(dir, "publishes"), "utf8").trim().split("\n"), ALL_NPM_PACKAGES);
+});
+
+test("stable prepare checks all stable versions even when the candidate is unpublished and propagates npm errors", (t) => {
+  const { bin, run } = stageNpmRelease(t, "0.2.0", `
+if [[ $ERROR ]]; then echo "$ERROR" >&2; exit 1; fi
+if [[ $2 == *@">=0.0.0" && $3 == version ]]; then
+  echo '["0.1.0","0.3.0"]'
+else
+  echo E404 >&2
+  exit 1
+fi
+`);
+  fs.writeFileSync(path.join(bin, "git"), '#!/bin/bash\n[[ $1 == fetch || $1 == merge-base ]]\n', { mode: 0o755 });
+  const downgrade = run(["prepare"], { ERROR: "" });
+  assert.equal(downgrade.status, 1);
+  assert.match(downgrade.stderr, /strictly newer than published stable "0\.3\.0"/);
+  const failure = run(["prepare"], { ERROR: "E503" });
+  assert.equal(failure.status, 1);
+  assert.match(failure.stderr, /Failed to query npm versions.*E503/);
+});
+
 // ---------------------------------------------------------------------------
 // 5. Binary header & Linux ELF portability validator tests
 // ---------------------------------------------------------------------------
@@ -514,6 +769,142 @@ test("verifyBinaryHeaderBuffer accepts exact ELF/Mach-O headers and rejects muta
   assert.throws(
     () => verifyBinaryHeaderBuffer(makeValidMachoHeader(0x0100000c, 6), "aarch64-apple-darwin"),
     /MH_EXECUTE/,
+  );
+});
+
+function makeValidPeHeader(
+  machine = 0x8664,
+  optionalMagic = 0x020b,
+  characteristics = 0x0022,
+  sizeOfOptionalHeader = 0x00f0,
+) {
+  const buf = Buffer.alloc(256, 0);
+  buf[0] = 0x4d; // M
+  buf[1] = 0x5a; // Z
+  const peOffset = 0x80;
+  buf.writeUInt32LE(peOffset, 0x3c);
+  buf[peOffset] = 0x50; // P
+  buf[peOffset + 1] = 0x45; // E
+  buf[peOffset + 2] = 0x00;
+  buf[peOffset + 3] = 0x00;
+  buf.writeUInt16LE(machine, peOffset + 4);
+  buf.writeUInt16LE(sizeOfOptionalHeader, peOffset + 20);
+  buf.writeUInt16LE(characteristics, peOffset + 22);
+  buf.writeUInt16LE(optionalMagic, peOffset + 24);
+  return buf;
+}
+
+test("verifyBinaryHeaderBuffer accepts PE32+ x86_64 executables and rejects mutated headers", () => {
+  const ok = verifyBinaryHeaderBuffer(makeValidPeHeader(), "x86_64-pc-windows-msvc");
+  assert.equal(ok.format, "pe");
+  assert.equal(ok.machine, 0x8664);
+
+  // Reject wrong CPU machine (ARM64 0xaa64 on x64 target)
+  assert.throws(
+    () => verifyBinaryHeaderBuffer(makeValidPeHeader(0xaa64), "x86_64-pc-windows-msvc"),
+    /PE COFF machine mismatch/,
+  );
+  // Reject PE32 (32-bit 0x010b) instead of PE32+ (64-bit 0x020b)
+  assert.throws(
+    () => verifyBinaryHeaderBuffer(makeValidPeHeader(0x8664, 0x010b), "x86_64-pc-windows-msvc"),
+    /PE32\+/,
+  );
+  // Reject DLL image (IMAGE_FILE_DLL = 0x2000)
+  assert.throws(
+    () => verifyBinaryHeaderBuffer(makeValidPeHeader(0x8664, 0x020b, 0x2002), "x86_64-pc-windows-msvc"),
+    /not DLL/,
+  );
+  // Reject missing/truncated optional header (SizeOfOptionalHeader < 2)
+  assert.throws(
+    () => verifyBinaryHeaderBuffer(makeValidPeHeader(0x8664, 0x020b, 0x0022, 0), "x86_64-pc-windows-msvc"),
+    /SizeOfOptionalHeader/,
+  );
+});
+
+test("verify-binaries extracts Windows zip, checks >1 MiB objdump output and rejects failed dumps and malformed zip", (t) => {
+  const dir = makeTempDir(t);
+  const bin = path.join(dir, "bundle", "bin");
+  fs.mkdirSync(bin, { recursive: true });
+  for (const name of ["synten.exe", "lastdb.exe", "lastal.exe"]) {
+    fs.writeFileSync(path.join(bin, name), makeValidPeHeader());
+  }
+  const zip = spawnSync("python3", ["-m", "zipfile", "-c", "bundle.zip", "bundle"], { cwd: dir, encoding: "utf8" });
+  assert.equal(zip.status, 0, zip.stderr);
+  fs.writeFileSync(path.join(dir, "objdump"), `#!/usr/bin/env node
+process.stdout.write("x".repeat(1100000) + "\\r\\n\\tDLL Name: KERNEL32.dll\\r\\n");
+process.exitCode = Number(process.env.DUMP_STATUS);
+`, { mode: 0o755 });
+  const run = (status) => spawnSync(process.execPath, [
+    path.join(REPO_ROOT, "scripts/release/release-lib.mjs"), "verify-binaries",
+    "--target", "x86_64-pc-windows-msvc", "--archive", "bundle.zip",
+  ], { cwd: dir, encoding: "utf8", env: { ...process.env, PATH: `${dir}:${process.env.PATH}`, DUMP_STATUS: status } });
+  const ok = run("0");
+  assert.equal(ok.status, 0, ok.stderr);
+  assert.match(ok.stdout, /PE DLL import portability OK bin\/lastal\.exe/);
+  const failed = run("1");
+  assert.notEqual(failed.status, 0);
+  assert.match(failed.stderr, /objdump -p failed/);
+  fs.writeFileSync(path.join(dir, "bundle.zip"), "PK\x03\x04truncated");
+  const malformed = run("0");
+  assert.notEqual(malformed.status, 0);
+  assert.match(malformed.stderr, /Failed to extract bundle\.zip:[\s\S]*BadZipFile/);
+});
+
+test("verifyWindowsPeImports allows built-in Windows OS/UCRT DLLs and rejects non-system DLLs", () => {
+  const cleanObjdump = `
+The Import Tables (interpreted .idata section contents)
+	DLL Name: KERNEL32.dll
+	DLL Name: ntdll.dll
+	DLL Name: bcryptprimitives.dll
+	DLL Name: api-ms-win-crt-runtime-l1-1-0.dll
+	DLL Name: api-ms-win-crt-heap-l1-1-0.dll
+`;
+  const ok = verifyWindowsPeImports(cleanObjdump, "bin/lastal.exe");
+  assert.equal(ok.ok, true);
+  assert.equal(ok.dlls.length, 5);
+
+  const mixed = (line) => `DLL Name: ntdll.dll\r\n\t${line}\r\nDLL Name: KERNEL32.dll\r\n`;
+  for (const contract of [
+    "conio", "convert", "environment", "filesystem", "heap", "locale", "math", "multibyte",
+    "private", "process", "runtime", "stdio", "string", "time", "utility",
+  ]) {
+    assert.ok(verifyWindowsPeImports(mixed(`DLL Name: API-MS-WIN-CRT-${contract}-L1-1-0.DLL`)).ok);
+  }
+  assert.ok(verifyWindowsPeImports(mixed("DLL Name: api-ms-win-core-synch-l1-2-0.dll")).ok);
+  assert.ok(verifyWindowsPeImports(mixed("DLL Name: API-MS-WIN-CORE-PATH-L1-1-0.DLL")).ok);
+  assert.equal(verifyWindowsPeImports(mixed("DLL Name: bcryptprimitives.dll")).dlls.length, 3);
+  assert.throws(() => verifyWindowsPeImports(mixed("DLL Name: third party.dll")), /third party\.dll/);
+  for (const line of ["DLL Name:", "DLL Name:  ", "DLL Name missing.dll", "DLL Name:kernel32.dll", "DLL Name: ntdll.dll\rjunk"]) {
+    assert.throws(() => verifyWindowsPeImports(mixed(line)), /malformed DLL Name/);
+  }
+
+  for (const badDll of [
+    "api-ms-win-crt-unknown-l1-1-0.dll",
+    "api-ms-win-core-unknown-l1-1-0.dll",
+    "api-ms-win-crt-runtime-l1-1-1.dll",
+    "api-ms-win-core-path-l1-2-0.dll",
+    "libstdc++-6.dll",
+    "libgcc_s_seh-1.dll",
+    "libwinpthread-1.dll",
+    "zlib1.dll",
+    "VCRUNTIME140.dll",
+    "cygwin1.dll",
+    "msys-2.0.dll",
+  ]) {
+    assert.throws(
+      () =>
+        verifyWindowsPeImports(
+          `${cleanObjdump}\tDLL Name: ${badDll}\n`,
+          "bin/lastal.exe",
+        ),
+      /forbidden non-system Windows DLL/,
+    );
+  }
+
+  // Fail-closed when no DLL imports are listed
+  assert.throws(
+    () => verifyWindowsPeImports("No import table here\n", "bin/synten.exe"),
+    /no DLL Name imports found/,
   );
 });
 

@@ -109,14 +109,14 @@ Pinned reference: `tanghaibao/jcvi@90e3811f7c04293689b52be61be31d379806031e`.
 ## 6. Distribution & Licensing
 
 - **Cargo (`synten`):** Pure-Rust install; discovers LAST via `--last-dir` or `PATH`. Offline saved-hit mode works with zero external binaries.
-- **Standalone & npm (`synten`):** Platform bundles shipping `synten`, `lastdb`, and `lastal` via optional platform packages (prefer bundled executables over install-time downloads). Verify Linux and macOS targets; native Windows LAST support remains unverified.
+- **Standalone & npm (`synten`):** Platform bundles shipping `synten`, `lastdb`, and `lastal` via optional platform packages (prefer bundled executables over install-time downloads). Covers Linux (`x64`/`arm64`), macOS (`x64`/`arm64`), and Windows `x64` (`v0.2.0+`, static MSVC CRT + static MSYS2 UCRT64 LAST with minimal `#ifdef _WIN32` patches).
 - **Licensing:** Target dual `MIT OR Apache-2.0` for independently written Rust code. Upstream LAST is `GPL-3.0-or-later`. Any redistributed bundle containing LAST binaries must preserve licenses/notices and provide matching corresponding source, build scripts, and patches; keep the external-LAST install path available.
 
 ## 7. Settled Design Decisions (Pre-M1)
 
 1. **Native MILP solver strategy (`quota`):** Abstract behind an internal `BipSolver` trait defaulting to a pure-Rust solver (no C++ build toolchain for `cargo install synten`). Benchmark on 50K × 50K plant block graphs in M3; **notify the maintainer before implementing any optional HiGHS Cargo feature**.
 2. **JCVI quirk & determinism policy (`docs/adr/0002`):** Default to clean canonical behavior (honoring `-n` and `--liftover_dist` in `--full`, forwarding `--no_strip_names` to `cscore`, fixed `simple` header, clean exit `0` + empty `.anchors` on 0 anchors, failing fast on duplicate BED IDs, stable score sorting in `blastfilter`, deterministic `(block_index, anchor_index)` equidistant $L_1$ tie-breaking in `liftover`). Gate bug-for-bug JCVI quirks behind `--jcvi-compat`.
-3. **Windows LAST support:** Ship bundled native `lastdb`/`lastal` for Linux and macOS first; support Windows via external LAST or WSL initially.
+3. **Windows LAST support:** Shipped Linux and macOS bundles in `v0.1.0`; added native Windows `x64` bundles (`synten-win32-x64` + `.zip`, static MSVC CRT + static MSYS2 UCRT64 LAST with minimal `#ifdef _WIN32` `fileMap.cc`/binary-stdout patches in unified `last-1655-source.tar.gz`) for `v0.2.0+`.
 4. **Library API & dependencies:** Treat the Rust crate as an internal-first CLI engine (no semver-stable public library commitment yet) with minimal, high-value dependencies (`clap`, `rayon`, compression, pure-Rust solver).
 
 ## 8. Pinned References

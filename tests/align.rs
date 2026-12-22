@@ -3,10 +3,12 @@ mod common;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+#[cfg(unix)]
+use synten::align::{AlignConfig, AlignError, discover_last_binaries, run_last_align};
 use synten::align::{
-    AlignConfig, AlignError, MoleculeMode, append_fasta_ext, compute_index_cache_key,
-    default_cache_dir, discover_last_binaries, hash_file_blake3, run_last_align,
+    MoleculeMode, append_fasta_ext, compute_index_cache_key, default_cache_dir, hash_file_blake3,
 };
+#[cfg(unix)]
 use synten::io::CompressMode;
 use tempfile::TempDir;
 

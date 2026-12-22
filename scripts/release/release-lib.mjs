@@ -6,7 +6,7 @@
  * dispatches one of the subcommands:
  *   - prepare             Parse ref/channel, verify SSOT, main ancestry, & npm monotonicity
  *   - verify-ssot         Verify Cargo.toml, Cargo.lock, and all npm manifests match
- *   - verify-binaries     Verify ELF/Mach-O headers + Linux readelf (glibc/RUNPATH) on archive
+ *   - verify-binaries     Verify ELF/Mach-O/PE headers + Linux readelf / Windows objdump on archive
  *   - verify-crate-clean  Verify `cargo package --list` contains zero GPL/LAST/bundle files
  *   - publish-npm         Publish platform packages first, poll visibility, then publish launcher
  */
@@ -23,6 +23,7 @@ export const PLATFORM_SLUGS = Object.freeze([
   "linux-arm64",
   "darwin-x64",
   "darwin-arm64",
+  "win32-x64",
 ]);
 
 export const PLATFORM_PACKAGE_NAMES = Object.freeze(
@@ -44,7 +45,49 @@ const TARGET_BINARY_SPECS = Object.freeze({
   "aarch64-unknown-linux-gnu": { format: "elf", machine: 183, label: "ELF aarch64" },
   "x86_64-apple-darwin": { format: "macho", cputype: 0x01000007, label: "Mach-O x86_64" },
   "aarch64-apple-darwin": { format: "macho", cputype: 0x0100000c, label: "Mach-O arm64" },
+  "x86_64-pc-windows-msvc": { format: "pe", machine: 0x8664, label: "PE32+ x86_64" },
 });
+
+const ALLOWED_WINDOWS_SYSTEM_DLLS = new Set([
+  "advapi32.dll",
+  // Exact API-set contracts from MinGW-w64's libwindowsapp.a and libucrt.a.
+  "api-ms-win-core-path-l1-1-0.dll",
+  "api-ms-win-core-synch-l1-2-0.dll",
+  "api-ms-win-crt-conio-l1-1-0.dll",
+  "api-ms-win-crt-convert-l1-1-0.dll",
+  "api-ms-win-crt-environment-l1-1-0.dll",
+  "api-ms-win-crt-filesystem-l1-1-0.dll",
+  "api-ms-win-crt-heap-l1-1-0.dll",
+  "api-ms-win-crt-locale-l1-1-0.dll",
+  "api-ms-win-crt-math-l1-1-0.dll",
+  "api-ms-win-crt-multibyte-l1-1-0.dll",
+  "api-ms-win-crt-private-l1-1-0.dll",
+  "api-ms-win-crt-process-l1-1-0.dll",
+  "api-ms-win-crt-runtime-l1-1-0.dll",
+  "api-ms-win-crt-stdio-l1-1-0.dll",
+  "api-ms-win-crt-string-l1-1-0.dll",
+  "api-ms-win-crt-time-l1-1-0.dll",
+  "api-ms-win-crt-utility-l1-1-0.dll",
+  "bcrypt.dll",
+  "bcryptprimitives.dll",
+  "crypt32.dll",
+  "dbghelp.dll",
+  "kernel32.dll",
+  "ntdll.dll",
+  "ole32.dll",
+  "powrprof.dll",
+  "psapi.dll",
+  "rpcrt4.dll",
+  "secur32.dll",
+  "shell32.dll",
+  "shlwapi.dll",
+  "ucrtbase.dll",
+  "user32.dll",
+  "userenv.dll",
+  "version.dll",
+  "winmm.dll",
+  "ws2_32.dll",
+]);
 
 const FORBIDDEN_CRATE_PATTERNS = [
   /(^|\/)COPYING\.GPL/i,
@@ -390,12 +433,14 @@ export function checkNpmMonotonicity({
 }
 
 /**
- * Query live published versions for an npm package (returns [] if unpublished/404).
+ * A bare npm view implicitly selects latest, which prerelease-only packages lack.
+ * Query an exact version, or all stable versions for the monotonicity check.
  */
-export function fetchPublishedNpmVersions(packageName) {
+export function fetchPublishedNpmVersions(packageName, selector = ">=0.0.0") {
+  const spec = `${packageName}@${selector}`;
   const res = spawnSync(
     "npm",
-    ["view", packageName, "versions", "--json", "--prefer-online"],
+    ["view", spec, "version", "--json", "--prefer-online"],
     { encoding: "utf8" },
   );
   if (res.status !== 0) {
@@ -404,19 +449,19 @@ export function fetchPublishedNpmVersions(packageName) {
       return [];
     }
     throw new Error(
-      `Failed to query npm versions for "${packageName}" (exit ${res.status}): ${combined.trim()}`,
+      `Failed to query npm versions for "${spec}" (exit ${res.status}): ${combined.trim()}`,
     );
   }
   const raw = res.stdout.trim();
   if (!raw) return [];
   const parsed = JSON.parse(raw);
-  if (Array.isArray(parsed)) return parsed;
+  if (Array.isArray(parsed) && parsed.every((v) => typeof v === "string")) return parsed;
   if (typeof parsed === "string") return [parsed];
-  throw new Error(`Unexpected npm view versions JSON for "${packageName}": ${raw}`);
+  throw new Error(`Unexpected npm view version JSON for "${spec}": ${raw}`);
 }
 
 /**
- * Verify ELF or Mach-O executable magic, 64-bit class, endianness, and CPU arch.
+ * Verify ELF, Mach-O, or PE32+ executable magic, 64-bit class, endianness, and CPU arch.
  */
 export function verifyBinaryHeaderBuffer(buf, targetTriple, label = "binary") {
   const spec = TARGET_BINARY_SPECS[targetTriple];
@@ -471,13 +516,61 @@ export function verifyBinaryHeaderBuffer(buf, targetTriple, label = "binary") {
     return { format: "macho", cputype, filetype };
   }
 
+  if (spec.format === "pe") {
+    if (buf.length < 64) {
+      throw new Error(`${label}: truncated PE DOS header (${buf.length} bytes)`);
+    }
+    if (buf[0] !== 0x4d || buf[1] !== 0x5a) {
+      throw new Error(`${label}: expected PE DOS magic (MZ) for ${targetTriple}`);
+    }
+    const peOffset = buf.readUInt32LE(0x3c);
+    if (peOffset + 26 > buf.length) {
+      throw new Error(
+        `${label}: truncated PE header at offset 0x${peOffset.toString(16)} (${buf.length} bytes available)`,
+      );
+    }
+    if (
+      buf[peOffset] !== 0x50 ||
+      buf[peOffset + 1] !== 0x45 ||
+      buf[peOffset + 2] !== 0x00 ||
+      buf[peOffset + 3] !== 0x00
+    ) {
+      throw new Error(`${label}: expected PE\\0\\0 signature at offset 0x${peOffset.toString(16)}`);
+    }
+    const machine = buf.readUInt16LE(peOffset + 4);
+    if (machine !== spec.machine) {
+      throw new Error(
+        `${label}: PE COFF machine mismatch for ${targetTriple} (expected 0x${spec.machine.toString(16)} [${spec.label}], got 0x${machine.toString(16)})`,
+      );
+    }
+    const sizeOfOptionalHeader = buf.readUInt16LE(peOffset + 20);
+    if (sizeOfOptionalHeader < 2) {
+      throw new Error(
+        `${label}: PE SizeOfOptionalHeader (${sizeOfOptionalHeader}) too small to contain PE32+ magic`,
+      );
+    }
+    const characteristics = buf.readUInt16LE(peOffset + 22);
+    if ((characteristics & 0x0002) === 0 || (characteristics & 0x2000) !== 0) {
+      throw new Error(
+        `${label}: expected executable PE image (not DLL), got characteristics 0x${characteristics.toString(16)}`,
+      );
+    }
+    const optionalMagic = buf.readUInt16LE(peOffset + 24);
+    if (optionalMagic !== 0x020b) {
+      throw new Error(
+        `${label}: expected PE32+ optional header magic 0x020b, got 0x${optionalMagic.toString(16)}`,
+      );
+    }
+    return { format: "pe", machine, optionalMagic, characteristics };
+  }
+
   throw new Error(`Unhandled binary format: ${spec.format}`);
 }
 
 export function verifyBinaryHeaderFile(filePath, targetTriple) {
   const fd = fs.openSync(filePath, "r");
   try {
-    const buf = Buffer.alloc(64);
+    const buf = Buffer.alloc(4096);
     const bytesRead = fs.readSync(fd, buf, 0, buf.length, 0);
     return verifyBinaryHeaderBuffer(
       buf.subarray(0, bytesRead),
@@ -487,6 +580,45 @@ export function verifyBinaryHeaderFile(filePath, targetTriple) {
   } finally {
     fs.closeSync(fd);
   }
+}
+
+/**
+ * Audit `objdump -p <exe>` DLL import table on Windows PE binaries:
+ *  - Fail-closed: requires at least one imported DLL
+ *  - Allows only built-in Windows 10/11 OS & UCRT DLLs (rejects MinGW, zlib,
+ *    Cygwin, MSYS, and dynamic VCRUNTIME/MSVCP redistributable DLLs)
+ */
+export function verifyWindowsPeImports(objdumpOutput, label = "binary") {
+  if (typeof objdumpOutput !== "string" || objdumpOutput.trim().length === 0) {
+    throw new Error(`${label}: empty objdump output`);
+  }
+
+  // Inspect the whole record, including spaces in names. Never consume a
+  // newline as whitespace after an empty DLL Name field.
+  const imports = new Set();
+  for (const [line] of objdumpOutput.matchAll(/^[ \t]*DLL[ \t]+Name\b[^\n]*/gim)) {
+    const record = /^[ \t]*DLL Name:[ \t](\S.*)\r?$/i.exec(line);
+    if (!record) {
+      throw new Error(`${label}: malformed DLL Name record in objdump output: ${line}`);
+    }
+    imports.add(record[1]);
+  }
+  const dlls = [...imports];
+  if (dlls.length === 0) {
+    throw new Error(
+      `${label}: no DLL Name imports found in objdump output (fail-closed PE import check)`,
+    );
+  }
+
+  const forbidden = dlls.filter((dll) => !ALLOWED_WINDOWS_SYSTEM_DLLS.has(dll.toLowerCase()));
+
+  if (forbidden.length > 0) {
+    throw new Error(
+      `${label}: forbidden non-system Windows DLL import(s) detected: ${forbidden.join(", ")}`,
+    );
+  }
+
+  return { ok: true, dlls };
 }
 
 function compareDotVersions(a, b) {
@@ -589,7 +721,7 @@ function sleepMs(ms) {
 
 function waitForNpmPackageVersion(packageName, version, { maxAttempts = 24, intervalMs = 5000 } = {}) {
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-    const versions = fetchPublishedNpmVersions(packageName);
+    const versions = fetchPublishedNpmVersions(packageName, version);
     if (versions.includes(version)) {
       console.log(`Confirmed ${packageName}@${version} is visible on npm (attempt ${attempt}/${maxAttempts})`);
       return;
@@ -609,7 +741,7 @@ function waitForNpmPackageVersion(packageName, version, { maxAttempts = 24, inte
 function verifyNpmDistTags(packageName, expectedTag, expectedVersion, channel) {
   const res = spawnSync(
     "npm",
-    ["view", packageName, "dist-tags", "--json", "--prefer-online"],
+    ["view", `${packageName}@${expectedVersion}`, "dist-tags", "--json", "--prefer-online"],
     { encoding: "utf8" },
   );
   if (res.status !== 0) {
@@ -678,7 +810,9 @@ function runPrepare(repoRoot) {
 
   if (meta.shouldPublishNpm) {
     for (const pkg of ALL_NPM_PACKAGES) {
-      const published = fetchPublishedNpmVersions(pkg);
+      const published = meta.isPrerelease
+        ? fetchPublishedNpmVersions(pkg, meta.version)
+        : fetchPublishedNpmVersions(pkg);
       checkNpmMonotonicity({
         packageName: pkg,
         version: meta.version,
@@ -703,6 +837,10 @@ function runPrepare(repoRoot) {
   console.log("Resolved release plan:", JSON.stringify(meta, null, 2));
 }
 
+function formatSpawnFailure(res) {
+  return (res.stderr || res.error?.message || `exit ${String(res.status)}`).trim();
+}
+
 function runVerifyBinaries(args) {
   let archive = "";
   let target = "";
@@ -720,11 +858,25 @@ function runVerifyBinaries(args) {
 
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "synten-bin-verify-"));
   try {
-    const tarRes = spawnSync("tar", ["-xzf", archive, "-C", tmpDir], {
-      encoding: "utf8",
-    });
-    if (tarRes.status !== 0) {
-      throw new Error(`Failed to extract ${archive}: ${tarRes.stderr.trim()}`);
+    if (archive.endsWith(".zip")) {
+      const pyBin = spawnSync("python3", ["--version"], { encoding: "utf8" }).status === 0
+        ? "python3"
+        : "python";
+      const zipRes = spawnSync(
+        pyBin,
+        ["-c", "import sys, zipfile; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])", archive, tmpDir],
+        { encoding: "utf8" },
+      );
+      if (zipRes.status !== 0) {
+        throw new Error(`Failed to extract ${archive}: ${formatSpawnFailure(zipRes)}`);
+      }
+    } else {
+      const tarRes = spawnSync("tar", ["-xzf", archive, "-C", tmpDir], {
+        encoding: "utf8",
+      });
+      if (tarRes.status !== 0) {
+        throw new Error(`Failed to extract ${archive}: ${formatSpawnFailure(tarRes)}`);
+      }
     }
     const entries = fs.readdirSync(tmpDir);
     if (entries.length !== 1) {
@@ -734,8 +886,11 @@ function runVerifyBinaries(args) {
     }
     const binDir = path.join(tmpDir, entries[0], "bin");
     const isLinux = target.includes("linux");
+    const isWindows = target.includes("windows");
+    const exeExt = isWindows ? ".exe" : "";
 
-    for (const binName of ["synten", "lastdb", "lastal"]) {
+    for (const baseName of ["synten", "lastdb", "lastal"]) {
+      const binName = `${baseName}${exeExt}`;
       const binPath = path.join(binDir, binName);
       if (!fs.existsSync(binPath)) {
         throw new Error(`Missing expected binary inside archive: bin/${binName}`);
@@ -751,12 +906,29 @@ function runVerifyBinaries(args) {
         );
         if (readelfRes.status !== 0) {
           throw new Error(
-            `readelf failed on bin/${binName}: ${readelfRes.stderr.trim()}`,
+            `readelf failed on bin/${binName}: ${formatSpawnFailure(readelfRes)}`,
           );
         }
         const elf = verifyLinuxElfPortability(readelfRes.stdout, maxGlibc, `bin/${binName}`);
         console.log(
           `ELF portability OK [<= GLIBC_${maxGlibc}] bin/${binName}: max=GLIBC_${elf.maxFound}`,
+        );
+      }
+
+      if (isWindows) {
+        const objdumpRes = spawnSync(
+          "objdump",
+          ["-p", binPath],
+          { encoding: "utf8", env: { ...process.env, LC_ALL: "C" }, maxBuffer: 64 * 1024 * 1024 },
+        );
+        if (objdumpRes.error || objdumpRes.status !== 0) {
+          throw new Error(
+            `objdump -p failed on bin/${binName}: ${formatSpawnFailure(objdumpRes)}`,
+          );
+        }
+        const pe = verifyWindowsPeImports(objdumpRes.stdout, `bin/${binName}`);
+        console.log(
+          `PE DLL import portability OK bin/${binName}: [${pe.dlls.join(", ")}]`,
         );
       }
     }
@@ -841,7 +1013,7 @@ function runPublishNpm(args) {
   }
 
   const publishOne = (pkgName, tarballName) => {
-    const existing = fetchPublishedNpmVersions(pkgName);
+    const existing = fetchPublishedNpmVersions(pkgName, version);
     if (existing.includes(version)) {
       console.log(`Skipping ${pkgName}@${version} (already published on npm; retry-safe)`);
       return;
@@ -864,13 +1036,13 @@ function runPublishNpm(args) {
   };
 
   try {
-    // 1. Publish all 4 platform sub-packages FIRST
+    // 1. Publish all 5 platform sub-packages FIRST
     for (const slug of PLATFORM_SLUGS) {
       const pkgName = `synten-${slug}`;
       publishOne(pkgName, `${pkgName}-${version}.tgz`);
     }
 
-    // 2. Confirm all 4 platform packages are visible on registry CDN before root launcher
+    // 2. Confirm all 5 platform packages are visible on registry CDN before root launcher
     for (const pkgName of PLATFORM_PACKAGE_NAMES) {
       waitForNpmPackageVersion(pkgName, version);
     }

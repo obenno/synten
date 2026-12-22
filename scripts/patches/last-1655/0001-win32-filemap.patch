@@ -1,0 +1,150 @@
+diff --git a/src/fileMap.cc b/src/fileMap.cc
+index c1f3d55..93bb42b 100644
+--- a/src/fileMap.cc
++++ b/src/fileMap.cc
+@@ -1,4 +1,6 @@
+ // Copyright 2010, 2013 Martin C. Frith
++// Modified 2026-12-22 by synten contributors: added #ifdef _WIN32 Win32
++// file-mapping implementation (GPL-3.0-or-later section 5(a) notice).
+ 
+ #include "fileMap.hh"
+ 
+@@ -12,6 +14,59 @@
+ // this code will not work on all platforms, e.g. windows.  Hopefully,
+ // it's easy to rewrite this code for those platforms.
+ 
++#ifdef _WIN32
++#ifndef WIN32_LEAN_AND_MEAN
++#define WIN32_LEAN_AND_MEAN
++#endif
++#include <windows.h>
++
++static std::string win32ErrorMessage( DWORD code ) {
++  char* msgBuf = 0;
++  DWORD len = FormatMessageA(
++      FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM |
++          FORMAT_MESSAGE_IGNORE_INSERTS,
++      NULL, code, MAKELANGID(LANG_NEUTRAL, SUBLANG_DEFAULT),
++      reinterpret_cast<LPSTR>(&msgBuf), 0, NULL );
++  std::string msg;
++  if( len > 0 && msgBuf ) {
++    msg.assign( msgBuf, len );
++    while( !msg.empty() && (msg.back() == '\r' || msg.back() == '\n') ) {
++      msg.pop_back();
++    }
++    LocalFree( msgBuf );
++  } else {
++    msg = "Win32 error " + cbrc::stringify( code );
++  }
++  return msg;
++}
++
++static void winErr( const std::string& s, DWORD code ) {
++  throw std::runtime_error( s + ": " + win32ErrorMessage( code ) );
++}
++
++static std::wstring utf8OrAnsiToWide( const std::string& s ) {
++  if( s.empty() ) return std::wstring();
++  UINT cp = CP_UTF8;
++  DWORD flags = MB_ERR_INVALID_CHARS;
++  int n = MultiByteToWideChar( cp, flags, s.c_str(), -1, NULL, 0 );
++  if( n == 0 ) {
++    cp = CP_ACP;
++    flags = 0;
++    n = MultiByteToWideChar( cp, flags, s.c_str(), -1, NULL, 0 );
++  }
++  if( n <= 0 ) {
++    winErr( "can't convert file path " + s, GetLastError() );
++  }
++  std::wstring wide( static_cast<size_t>(n), L'\0' );
++  if( MultiByteToWideChar( cp, flags, s.c_str(), -1, &wide[0], n ) <= 0 ) {
++    winErr( "can't convert file path " + s, GetLastError() );
++  }
++  if( !wide.empty() && wide.back() == L'\0' ) {
++    wide.pop_back();
++  }
++  return wide;
++}
++#else
+ #include <fcntl.h>  // open
+ #include <unistd.h>  // close
+ #include <sys/mman.h>  // mmap, munmap
+@@ -19,6 +74,7 @@
+ static void err( const std::string& s ) {
+   throw std::runtime_error( s + ": " + std::strerror(errno) );
+ }
++#endif
+ 
+ // This function tries to force the file-mapping to actually get
+ // loaded into memory, by reading it sequentially.  Without this,
+@@ -39,6 +95,63 @@ static void primeMemory( void* begin, size_t bytes ){
+ 
+ namespace cbrc{
+ 
++#ifdef _WIN32
++void* openFileMap( const std::string& fileName, size_t bytes ){
++  if( bytes == 0 ) return 0;
++
++  std::wstring wideName = utf8OrAnsiToWide( fileName );
++  HANDLE hFile = CreateFileW(
++      wideName.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
++      OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL );
++  if( hFile == INVALID_HANDLE_VALUE ) {
++    winErr( "can't open file " + fileName, GetLastError() );
++  }
++
++  LARGE_INTEGER fileSize;
++  if( !GetFileSizeEx( hFile, &fileSize ) ) {
++    DWORD code = GetLastError();
++    CloseHandle( hFile );
++    winErr( "can't stat file " + fileName, code );
++  }
++  if( fileSize.QuadPart < 0 ||
++      static_cast<unsigned long long>(fileSize.QuadPart) <
++          static_cast<unsigned long long>(bytes) ) {
++    CloseHandle( hFile );
++    throw std::runtime_error(
++        "can't map file " + fileName + ": file smaller than requested mapping" );
++  }
++
++  HANDLE hMap = CreateFileMappingW( hFile, NULL, PAGE_READONLY, 0, 0, NULL );
++  if( hMap == NULL ) {
++    DWORD code = GetLastError();
++    CloseHandle( hFile );
++    winErr( "can't map file " + fileName, code );
++  }
++
++  void* m = MapViewOfFile( hMap, FILE_MAP_READ, 0, 0, bytes );
++  if( m == NULL ) {
++    DWORD code = GetLastError();
++    CloseHandle( hMap );
++    CloseHandle( hFile );
++    winErr( "can't map file " + fileName, code );
++  }
++
++  CloseHandle( hMap );
++  CloseHandle( hFile );
++
++  primeMemory( m, bytes );
++
++  return m;
++}
++
++void closeFileMap( void* begin, size_t bytes ){
++  if( bytes == 0 ) return;
++  if( !UnmapViewOfFile( begin ) ) {
++    winErr( "failed to \"UnmapViewOfFile\" " + stringify(bytes) + " bytes",
++            GetLastError() );
++  }
++}
++#else
+ void* openFileMap( const std::string& fileName, size_t bytes ){
+   if( bytes == 0 ) return 0;
+ 
+@@ -61,5 +174,6 @@ void closeFileMap( void* begin, size_t bytes ){
+   int e = munmap( begin, bytes );
+   if( e < 0 ) err( "failed to \"munmap\" " + stringify(bytes) + " bytes" );
+ }
++#endif
+ 
+ }  // end namespace

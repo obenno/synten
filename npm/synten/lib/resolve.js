@@ -9,6 +9,7 @@ const PLATFORM_PACKAGES = Object.freeze({
   "linux:arm64": "synten-linux-arm64",
   "darwin:x64": "synten-darwin-x64",
   "darwin:arm64": "synten-darwin-arm64",
+  "win32:x64": "synten-win32-x64",
 });
 
 class ResolutionError extends Error {
@@ -62,16 +63,17 @@ function safeRealpath(targetPath, realpathSync) {
   }
 }
 
-function readPathEnv(env, platform) {
+function readEnvVar(env, name, platform) {
   if (!env) {
     return "";
   }
-  if (typeof env.PATH === "string") {
-    return env.PATH;
+  if (typeof env[name] === "string") {
+    return env[name];
   }
   if (platform === "win32") {
+    const targetLower = name.toLowerCase();
     for (const key of Object.keys(env)) {
-      if (key.toLowerCase() === "path" && typeof env[key] === "string") {
+      if (key.toLowerCase() === targetLower && typeof env[key] === "string") {
         return env[key];
       }
     }
@@ -80,7 +82,7 @@ function readPathEnv(env, platform) {
 }
 
 function findBinaryOnPath({ platform, env, selfPath, isExecutable, realpathSync }) {
-  const pathValue = readPathEnv(env, platform);
+  const pathValue = readEnvVar(env, "PATH", platform);
   if (!pathValue) {
     return null;
   }
@@ -121,11 +123,11 @@ function formatMissingBinaryMessage(platform, arch, pkgName) {
     );
   } else {
     lines.push(
-      `synten: prebuilt npm bundles with LAST are currently published for Linux (x64, arm64) and macOS (x64, arm64); ${platform}/${arch} is not bundled.`,
+      `synten: prebuilt npm bundles with LAST are currently published for Linux (x64, arm64), macOS (x64, arm64), and Windows (x64); ${platform}/${arch} is not bundled.`,
     );
   }
   lines.push(
-    `  - On Windows or other targets: install via "cargo install synten" with external LAST (lastdb/lastal) on PATH or --last-dir, or run synten inside WSL (Linux).`,
+    `  - On other targets: install via "cargo install --git https://github.com/obenno/synten.git --locked" with external LAST (lastdb/lastal) on PATH or --last-dir, or run synten inside WSL (Linux).`,
   );
   lines.push(
     `  - Or point SYNTEN_BINARY_PATH to an existing native synten executable.`,
@@ -155,7 +157,7 @@ function resolveSynten(options = {}) {
   const selfPath = options.selfPath ?? null;
 
   // 1. Explicit env override
-  const envOverride = typeof env.SYNTEN_BINARY_PATH === "string" ? env.SYNTEN_BINARY_PATH.trim() : "";
+  const envOverride = readEnvVar(env, "SYNTEN_BINARY_PATH", platform).trim();
   if (envOverride) {
     if (!isExecutable(envOverride, platform)) {
       throw new ResolutionError(
@@ -172,9 +174,10 @@ function resolveSynten(options = {}) {
   // 2. Bundled platform optional package
   const pkgName = getPlatformPackageName(platform, arch);
   if (pkgName) {
+    const bundledExeName = platform === "win32" ? "synten.exe" : "synten";
     let pkgBinary = null;
     try {
-      pkgBinary = resolvePackage(`${pkgName}/bin/synten`);
+      pkgBinary = resolvePackage(`${pkgName}/bin/${bundledExeName}`);
     } catch {
       pkgBinary = null;
     }
@@ -215,9 +218,9 @@ function resolveSynten(options = {}) {
  * @param {string | null} bundledLastDir
  * @returns {NodeJS.ProcessEnv}
  */
-function buildChildEnv(env, bundledLastDir) {
+function buildChildEnv(env, bundledLastDir, platform = process.platform) {
   const childEnv = { ...env };
-  const userSet = typeof childEnv.SYNTEN_LAST_DIR === "string" && childEnv.SYNTEN_LAST_DIR.length > 0;
+  const userSet = readEnvVar(env, "SYNTEN_LAST_DIR", platform).length > 0;
   if (bundledLastDir && !userSet) {
     childEnv.SYNTEN_LAST_DIR = bundledLastDir;
   }
