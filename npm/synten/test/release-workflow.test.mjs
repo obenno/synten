@@ -213,17 +213,19 @@ test("release.yml enforces split retry-safe job DAG, environment isolation, OIDC
   assert.match(jobs.build, /verify-crate-clean/);
   assert.match(jobs.build, /verify-binaries/);
 
-  // Stage SLSA attestation + draft-first release
+  // Stage SLSA attestation + draft-first release + GH_REPO without checkout
   assert.match(jobs.stage, /actions\/attest-build-provenance@[0-9a-f]{40}/);
   assert.match(jobs.stage, /subject-checksums:\s*dist\/SHA256SUMS\.txt/);
   assert.match(jobs.stage, /--draft/);
+  assert.match(jobs.stage, /GH_REPO:\s*\$\{\{\s*github\.repository\s*\}\}/);
 
   // Publish npm OIDC (id-token: write, Node 24, no ambient NODE_AUTH_TOKEN)
   assert.match(jobs["publish-npm"], /id-token:\s*write/);
   assert.match(jobs["publish-npm"], /node-version:\s*"24"/);
   assert.doesNotMatch(jobs["publish-npm"], /NODE_AUTH_TOKEN:/);
 
-  // Publish release flips draft live with channel-aware --prerelease / --latest flags
+  // Publish release flips draft live with channel-aware --prerelease / --latest flags + GH_REPO
+  assert.match(jobs["publish-release"], /GH_REPO:\s*\$\{\{\s*github\.repository\s*\}\}/);
   assert.match(jobs["publish-release"], /gh release edit "\$\{TAG\}" --draft=false --prerelease --latest=false/);
   assert.match(jobs["publish-release"], /gh release edit "\$\{TAG\}" --draft=false --prerelease=false --latest/);
 });
