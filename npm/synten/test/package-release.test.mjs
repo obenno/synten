@@ -307,6 +307,84 @@ test("build-last.sh verifies both raw and applied patches in bundled offline sou
   assert.deepEqual(fs.readFileSync(path.join(dir, "out/last-1655-source.tar.gz")), fs.readFileSync(archive));
 });
 
+test("build-last.sh invokes windres with --use-temp-file and relative paths from $RES_DIR when TMPDIR has spaces", (t) => {
+  const { dir, source, env } = stageLastSource(t);
+  const tmpWithSpaces = path.join(dir, "tmp with spaces");
+  const stubBin = path.join(dir, "stub-bin");
+  const windresLog = path.join(dir, "windres.log");
+  fs.mkdirSync(tmpWithSpaces, { recursive: true });
+  fs.mkdirSync(stubBin, { recursive: true });
+
+  writeExec(
+    path.join(stubBin, "uname"),
+    `#!/bin/sh
+case "$1" in
+  -s) printf 'MINGW64_NT-10.0\\n' ;;
+  -m) printf 'x86_64\\n' ;;
+  *) printf 'MINGW64_NT-10.0\\n' ;;
+esac
+`,
+  );
+
+  writeExec(
+    path.join(stubBin, "windres"),
+    `#!/usr/bin/env bash
+set -euo pipefail
+case "$PWD" in
+  *" "*/*synten-patches) ;;
+  *) printf 'unexpected windres cwd: %s\\n' "$PWD" >&2; exit 1 ;;
+esac
+for arg in "$@"; do
+  case "$arg" in
+    *" "*) printf 'windres received argument with whitespace: %s\\n' "$arg" >&2; exit 1 ;;
+  esac
+done
+printf '%s\\n' "$*" >> ${JSON.stringify(windresLog)}
+out=""
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = "-o" ]; then
+    out="$2"
+    shift 2
+  else
+    shift
+  fi
+done
+[ -n "$out" ] || exit 1
+printf 'fake-coff\\n' > "$out"
+`,
+  );
+
+  fs.writeFileSync(
+    path.join(source, "src", "makefile"),
+    `../bin/lastdb ../bin/lastal:
+\tfor file in *.cc; do grep -qx patched "$$file" || exit 1; done
+\tbase=$$(basename "$@"); test -f "win32-$$base.o"
+\tprintf '#!/bin/sh\\necho LAST 1655\\n' > "$@.exe"
+\tchmod +x "$@.exe"
+`,
+  );
+
+  const res = spawnSync("bash", ["build-last.sh", "--source-dir", source, "--out-dir", "out"], {
+    cwd: dir,
+    encoding: "utf8",
+    env: {
+      ...env,
+      PATH: `${stubBin}:${env.PATH}`,
+      TMPDIR: tmpWithSpaces,
+    },
+  });
+  assert.equal(res.status, 0, `stdout:\n${res.stdout}\nstderr:\n${res.stderr}`);
+  assert.ok(fs.existsSync(path.join(dir, "out", "bin", "lastdb.exe")));
+  assert.ok(fs.existsSync(path.join(dir, "out", "bin", "lastal.exe")));
+  assert.deepEqual(
+    fs.readFileSync(windresLog, "utf8").trim().split(/\r?\n/),
+    [
+      "--use-temp-file -O coff -c 65001 -I . win32-lastdb.rc -o ../src/win32-lastdb.o",
+      "--use-temp-file -O coff -c 65001 -I . win32-lastal.rc -o ../src/win32-lastal.o",
+    ],
+  );
+});
+
 test("package-release.sh --help prints usage and exits 0", () => {
   const res = spawnSync(PACKAGE_SCRIPT, ["--help"], { encoding: "utf8" });
   assert.equal(res.status, 0, res.stderr);

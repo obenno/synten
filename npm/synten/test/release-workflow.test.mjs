@@ -344,17 +344,44 @@ cp "$file" "$2"
   assert.equal(run().status, 22);
 });
 
-test("ci.yml includes workflow_dispatch, Windows (stable), and Dependabot updates github-actions on dev", () => {
+test("ci.yml includes workflow_dispatch, Windows (stable), SYNTEN_REQUIRE_WIN32_RESOURCE, and Dependabot updates github-actions on dev", () => {
   const ciYaml = fs.readFileSync(CI_YML, "utf8");
+  const ciJobs = extractWorkflowJobs(ciYaml);
   assert.match(ciYaml, /^\s+workflow_dispatch:/m);
   assert.match(ciYaml, /bump-version\.mjs --check/);
   assert.match(ciYaml, /name:\s*Windows \(stable\)/);
   assert.match(ciYaml, /os:\s*windows-2025/);
+  assert.match(ciJobs.check, /^\s+SYNTEN_REQUIRE_WIN32_RESOURCE:\s*"?1"?\s*$/m);
   assert.match(ciYaml, /if: runner\.os == 'Windows'\s+shell: bash\s+run: node --test --test-name-pattern='\^CLI launcher resolves bundled platform package' npm\/synten\/test\/launcher\.test\.mjs/);
 
   const depYaml = fs.readFileSync(DEPENDABOT_YML, "utf8");
   assert.match(depYaml, /package-ecosystem:\s*"github-actions"/);
   assert.match(depYaml, /target-branch:\s*"dev"/);
+});
+
+test("all 5 npm platform READMEs document git Cargo install and GPLv3 Sections 5(a) and 6(d)", () => {
+  assert.equal(PLATFORM_SLUGS.length, 5);
+  for (const slug of PLATFORM_SLUGS) {
+    const readme = fs.readFileSync(
+      path.join(REPO_ROOT, "npm", "platforms", slug, "README.md"),
+      "utf8",
+    );
+    assert.match(
+      readme,
+      /cargo install --git https:\/\/github\.com\/obenno\/synten\.git --locked/,
+      `${slug} README must document git Cargo install`,
+    );
+    assert.doesNotMatch(
+      readme,
+      /\bcargo install synten\b/,
+      `${slug} README must not reference unpublished crates.io install`,
+    );
+    assert.match(
+      readme,
+      /GPLv3 Sections 5\(a\) and 6\(d\)/,
+      `${slug} README must cite GPLv3 Sections 5(a) and 6(d)`,
+    );
+  }
 });
 
 test("Linux npm platform manifests declare libc: [glibc]", () => {

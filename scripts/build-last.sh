@@ -433,8 +433,11 @@ if is_windows_host; then
 
   RES_DIR="${SRC_WORK}/synten-patches"
 
-  "$WINDRES_BIN" -O coff -c 65001 -I "$RES_DIR" "${RES_DIR}/win32-lastdb.rc" -o "${SRC_WORK}/src/win32-lastdb.o"
-  "$WINDRES_BIN" -O coff -c 65001 -I "$RES_DIR" "${RES_DIR}/win32-lastal.rc" -o "${SRC_WORK}/src/win32-lastal.o"
+  (
+    cd "$RES_DIR"
+    "$WINDRES_BIN" --use-temp-file -O coff -c 65001 -I . win32-lastdb.rc -o ../src/win32-lastdb.o
+    "$WINDRES_BIN" --use-temp-file -O coff -c 65001 -I . win32-lastal.rc -o ../src/win32-lastal.o
+  )
 
   make -C "${SRC_WORK}/src" -j "$JOBS" \
     CXX="$CXX_BIN" \

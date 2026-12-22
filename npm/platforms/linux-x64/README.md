@@ -17,8 +17,8 @@ This package is an aggregate distribution containing two independently licensed 
 
 ## GPLv3 Corresponding Source & Reproducible Build
 
-In accordance with GPLv3 Section 6(d):
+In accordance with GPLv3 Sections 5(a) and 6(d):
 
 - **`COPYING.GPL-3.0`**, **`NOTICE`**, **`LAST_BUILD_INFO.txt`**, and the reproducible build script **`build-last.sh`** are included directly in this package.
 - Matching Corresponding Source (**`last-1655-source.tar.gz`** and `.sha256`) and **`build-last.sh`** are published alongside each release at <https://github.com/obenno/synten/releases>.
-- You may always bypass bundled LAST via `--last-dir <DIR>`, `SYNTEN_LAST_DIR`, or a pure-Rust `cargo install synten` build.
+- You may always bypass bundled LAST via `--last-dir <DIR>`, `SYNTEN_LAST_DIR`, or a pure-Rust `cargo install --git https://github.com/obenno/synten.git --locked` build.

@@ -76,11 +76,10 @@ END
     fs::write(&rc_path, rc_body).expect("write win32-synten.rc");
 
     let target_env = env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
-    let target_arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
 
     if target_env == "msvc" {
         let res_path = out_dir.join("synten.res");
-        if let Some(rc_exe) = find_windows_sdk_rc(&target_arch) {
+        if let Some(rc_exe) = find_windows_sdk_rc() {
             let status = Command::new(&rc_exe)
                 .arg("/nologo")
                 .arg("/c65001")
@@ -114,11 +113,19 @@ END
     } else if target_env == "gnu" {
         let obj_path = out_dir.join("synten-res.o");
         let status = Command::new("windres")
-            .args(["-O", "coff", "-c", "65001", "-I"])
-            .arg(&out_dir)
-            .arg(&rc_path)
-            .arg("-o")
-            .arg(&obj_path)
+            .current_dir(&out_dir)
+            .args([
+                "--use-temp-file",
+                "-O",
+                "coff",
+                "-c",
+                "65001",
+                "-I",
+                ".",
+                "win32-synten.rc",
+                "-o",
+                "synten-res.o",
+            ])
             .status();
         match status {
             Ok(s) if s.success() => {
@@ -147,7 +154,7 @@ fn parse_version_triple(ver: &str) -> (u16, u16, u16) {
     (major, minor, patch)
 }
 
-fn find_windows_sdk_rc(target_arch: &str) -> Option<PathBuf> {
+fn find_windows_sdk_rc() -> Option<PathBuf> {
     if Command::new("rc.exe")
         .arg("/?")
         .stdout(std::process::Stdio::null())
@@ -158,7 +165,7 @@ fn find_windows_sdk_rc(target_arch: &str) -> Option<PathBuf> {
         return Some(PathBuf::from("rc.exe"));
     }
 
-    let arch_dir = match target_arch {
+    let arch_dir = match env::consts::ARCH {
         "aarch64" => "arm64",
         "x86" => "x86",
         _ => "x64",
