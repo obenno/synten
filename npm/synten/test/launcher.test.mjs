@@ -317,31 +317,28 @@ test("CLI launcher resolves bundled platform package and injects SYNTEN_LAST_DIR
     path.join(dir, "node_modules", pkgName, "package.json"),
     JSON.stringify({ name: pkgName, version: "0.1.0" }),
   );
-  writeExecutable(
-    path.join(platformBinDir, "synten"),
-    `#!/bin/sh
-printf 'LAST_DIR=%s\\n' "$SYNTEN_LAST_DIR"
-`,
-  );
+  const exeName = process.platform === "win32" ? "synten.exe" : "synten";
+  fs.copyFileSync(process.execPath, path.join(platformBinDir, exeName));
 
   const stagedLauncher = path.join(pkgRoot, "bin", "synten.js");
+  const args = [stagedLauncher, "-e", "console.log(process.env.SYNTEN_LAST_DIR)"];
 
   // 1. Auto-injects SYNTEN_LAST_DIR when unset
-  const injected = spawnSync(process.execPath, [stagedLauncher], {
+  const injected = spawnSync(process.execPath, args, {
     env: { PATH: "" },
     encoding: "utf8",
   });
   assert.equal(injected.status, 0, injected.stderr);
-  assert.equal(injected.stdout.trim(), `LAST_DIR=${platformBinDir}`);
+  assert.equal(injected.stdout.trim(), fs.realpathSync(platformBinDir));
 
   // 2. Preserves user-supplied SYNTEN_LAST_DIR
   const customLastDir = path.join(dir, "user-last-bin");
-  const preserved = spawnSync(process.execPath, [stagedLauncher], {
+  const preserved = spawnSync(process.execPath, args, {
     env: { PATH: "", SYNTEN_LAST_DIR: customLastDir },
     encoding: "utf8",
   });
   assert.equal(preserved.status, 0, preserved.stderr);
-  assert.equal(preserved.stdout.trim(), `LAST_DIR=${customLastDir}`);
+  assert.equal(preserved.stdout.trim(), customLastDir);
 });
 
 test("CLI launcher skips self symlink on PATH and invokes next native binary (or fails cleanly)", (t) => {

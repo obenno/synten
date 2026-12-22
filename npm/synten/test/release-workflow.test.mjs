@@ -239,12 +239,38 @@ test("release.yml enforces split retry-safe job DAG, environment isolation, OIDC
   assert.match(jobs["publish-release"], /gh release edit "\$\{TAG\}" --draft=false --prerelease=false --latest/);
 });
 
+test("release.yml builds once offline from the primary export and checksums all GPL source assets", (t) => {
+  const { build, stage } = extractWorkflowJobs(fs.readFileSync(RELEASE_YML, "utf8"));
+  const primary = extractRunBodies(build).find(({ body }) => body.includes("--source-tarball-out"));
+  assert.match(build, /if: matrix\.primary == 'true'\s+shell: bash\s+run: \|\s+set -euo pipefail\s+scripts\/build-last\.sh --source-tarball-out/);
+  assert.match(build, /runner\.os != 'Windows' && matrix\.primary != 'true'/);
+  assert.match(primary.body, /--source-tarball-out dist\/last-1655-source\.tar\.gz\s+\(cd dist && sha256sum -c last-1655-source\.tar\.gz\.sha256\)/);
+  assert.match(primary.body, /--source-tarball dist\/last-1655-source\.tar\.gz \\\s+--out-dir "\$\{RUNNER_TEMP\}\/last-dist"/);
+  assert.equal(primary.body.match(/--out-dir/g).length, 1);
+  for (const asset of ["last-1655-source.tar.gz", "last-1655-source.tar.gz.sha256"]) {
+    assert.ok(build.includes(`cmp dist/${asset} "\${RUNNER_TEMP}/last-dist/${asset}"`));
+  }
+
+  // Run the workflow's aggregate checksum command on a minimal release inventory.
+  const dir = makeTempDir(t);
+  const files = ["synten-test.tar.gz", "synten-test.zip", "synten-test.tgz",
+    "last-1655-source.tar.gz", "last-1655-source.tar.gz.sha256", "build-last.sh"];
+  for (const file of files) fs.writeFileSync(path.join(dir, file), file);
+  const line = stage.split("\n").find((s) => s.includes("> SHA256SUMS.txt"));
+  assert.ok(line);
+  const res = spawnSync("bash", ["-c", line], { cwd: dir, encoding: "utf8" });
+  assert.equal(res.status, 0, res.stderr);
+  const sums = fs.readFileSync(path.join(dir, "SHA256SUMS.txt"), "utf8").trim().split("\n");
+  assert.deepEqual(sums.map((s) => s.split("  ")[1]).sort(), files.sort());
+});
+
 test("ci.yml includes workflow_dispatch, Windows (stable), and Dependabot updates github-actions on dev", () => {
   const ciYaml = fs.readFileSync(CI_YML, "utf8");
   assert.match(ciYaml, /^\s+workflow_dispatch:/m);
   assert.match(ciYaml, /bump-version\.mjs --check/);
   assert.match(ciYaml, /name:\s*Windows \(stable\)/);
   assert.match(ciYaml, /os:\s*windows-2025/);
+  assert.match(ciYaml, /if: runner\.os == 'Windows'\s+shell: bash\s+run: node --test --test-name-pattern='\^CLI launcher resolves bundled platform package' npm\/synten\/test\/launcher\.test\.mjs/);
 
   const depYaml = fs.readFileSync(DEPENDABOT_YML, "utf8");
   assert.match(depYaml, /package-ecosystem:\s*"github-actions"/);
@@ -382,14 +408,16 @@ test("repository currently satisfies Version SSOT and bump-version.mjs --check p
 test("bumpRepoVersion updates all tracked manifests in lockstep and detects drift", (t) => {
   const dir = makeTempDir(t);
   stageManifestRepo(dir);
+  bumpRepoVersion(dir, "0.1.0");
 
   // --dry-run does not mutate files
   const dry = bumpRepoVersion(dir, "0.2.0-rc.1", { dryRun: true });
   assert.equal(dry.changed.length, 9);
-  assert.equal(readCargoVersion(path.join(dir, "Cargo.toml")), readCargoVersion(path.join(REPO_ROOT, "Cargo.toml")));
+  assert.equal(verifyVersionSsot(dir, "0.1.0").ok, true);
 
   // Real bump updates Cargo.toml, Cargo.lock, npm/synten, all 5 platform packages, and website/package.json
   const applied = bumpRepoVersion(dir, "0.2.0-rc.1");
+  assert.deepEqual(applied.changed, dry.changed);
   assert.equal(applied.version, "0.2.0-rc.1");
   assert.equal(applied.channel, "rc");
   assert.equal(verifyVersionSsot(dir, "0.2.0-rc.1").ok, true);
@@ -577,6 +605,31 @@ test("verifyBinaryHeaderBuffer accepts PE32+ x86_64 executables and rejects muta
   );
 });
 
+test("verify-binaries checks imports after more than 1 MiB of objdump output and rejects failed dumps", (t) => {
+  const dir = makeTempDir(t);
+  const bin = path.join(dir, "bundle", "bin");
+  fs.mkdirSync(bin, { recursive: true });
+  for (const name of ["synten.exe", "lastdb.exe", "lastal.exe"]) {
+    fs.writeFileSync(path.join(bin, name), makeValidPeHeader());
+  }
+  const tar = spawnSync("tar", ["-czf", "bundle.tar.gz", "bundle"], { cwd: dir, encoding: "utf8" });
+  assert.equal(tar.status, 0, tar.stderr);
+  fs.writeFileSync(path.join(dir, "objdump"), `#!/usr/bin/env node
+process.stdout.write("x".repeat(1100000) + "\\r\\n\\tDLL Name: KERNEL32.dll\\r\\n");
+process.exitCode = Number(process.env.DUMP_STATUS);
+`, { mode: 0o755 });
+  const run = (status) => spawnSync(process.execPath, [
+    path.join(REPO_ROOT, "scripts/release/release-lib.mjs"), "verify-binaries",
+    "--target", "x86_64-pc-windows-msvc", "--archive", "bundle.tar.gz",
+  ], { cwd: dir, encoding: "utf8", env: { ...process.env, PATH: `${dir}:${process.env.PATH}`, DUMP_STATUS: status } });
+  const ok = run("0");
+  assert.equal(ok.status, 0, ok.stderr);
+  assert.match(ok.stdout, /PE DLL import portability OK bin\/lastal\.exe/);
+  const failed = run("1");
+  assert.notEqual(failed.status, 0);
+  assert.match(failed.stderr, /objdump -p failed/);
+});
+
 test("verifyWindowsPeImports allows built-in Windows OS/UCRT DLLs and rejects non-system DLLs", () => {
   const cleanObjdump = `
 The Import Tables (interpreted .idata section contents)
@@ -589,6 +642,13 @@ The Import Tables (interpreted .idata section contents)
   const ok = verifyWindowsPeImports(cleanObjdump, "bin/lastal.exe");
   assert.equal(ok.ok, true);
   assert.equal(ok.dlls.length, 5);
+
+  const mixed = (line) => `DLL Name: ntdll.dll\r\n\t${line}\r\nDLL Name: KERNEL32.dll\r\n`;
+  assert.equal(verifyWindowsPeImports(mixed("DLL Name: bcryptprimitives.dll")).dlls.length, 3);
+  assert.throws(() => verifyWindowsPeImports(mixed("DLL Name: third party.dll")), /third party\.dll/);
+  for (const line of ["DLL Name:", "DLL Name:  ", "DLL Name missing.dll", "DLL Name:kernel32.dll", "DLL Name: ntdll.dll\rjunk"]) {
+    assert.throws(() => verifyWindowsPeImports(mixed(line)), /malformed DLL Name/);
+  }
 
   for (const badDll of [
     "libstdc++-6.dll",

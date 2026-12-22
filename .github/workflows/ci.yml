@@ -98,6 +98,11 @@ jobs:
         shell: bash
         run: cargo test --locked
 
+      - name: Test bundled npm launcher on Windows
+        if: runner.os == 'Windows'
+        shell: bash
+        run: node --test --test-name-pattern='^CLI launcher resolves bundled platform package' npm/synten/test/launcher.test.mjs
+
   npm-launcher:
     name: npm launcher, packaging & workflow tests
     runs-on: ubuntu-24.04

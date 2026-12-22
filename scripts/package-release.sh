@@ -280,8 +280,14 @@ run_smoke_suite_for_runner() {
   (
     cd "$live_dir"
     env -u SYNTEN_LAST_DIR -u SYNTEN_BINARY_PATH PATH="" \
-      "${runner[@]}" ortholog Q S --dbtype prot --cpus 1 --cache-dir "$cache_dir" --out-dir out
+      "${runner[@]}" ortholog Q S --dbtype prot --cpus 1 --cache-dir "$cache_dir" --compress none --out-dir out
   )
+  require_file "${live_dir}/out/Q.S.last" "${label} live Q.S.last"
+  # Read bytes directly so Windows text-mode tools cannot hide CRLF output.
+  node -e '
+    const raw = require("node:fs").readFileSync(process.argv[1]);
+    if (!raw.includes(10) || raw.includes(13)) process.exit(1);
+  ' "${live_dir}/out/Q.S.last" || die "${label} live Q.S.last must use LF without carriage returns"
   require_file "${live_dir}/out/Q.S.anchors" "${label} live Q.S.anchors"
   require_file "${live_dir}/out/Q.S.lifted.anchors" "${label} live Q.S.lifted.anchors"
   grep -q '^###$' "${live_dir}/out/Q.S.anchors" || die "${label} live anchors missing block header"

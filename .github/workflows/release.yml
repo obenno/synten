@@ -173,8 +173,20 @@ jobs:
           set -euo pipefail
           node scripts/release/release-lib.mjs verify-crate-clean
 
-      - name: Build pinned LAST v1655 (Linux/macOS)
-        if: runner.os != 'Windows'
+      - name: Export LAST v1655 and build offline from the release source (primary leg)
+        if: matrix.primary == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          scripts/build-last.sh --source-tarball-out dist/last-1655-source.tar.gz
+          (cd dist && sha256sum -c last-1655-source.tar.gz.sha256)
+          # Run the bundled script outside the checkout, without the repository patch directory.
+          cp scripts/build-last.sh "${RUNNER_TEMP}/build-last.sh"
+          bash "${RUNNER_TEMP}/build-last.sh" --source-tarball dist/last-1655-source.tar.gz \
+            --out-dir "${RUNNER_TEMP}/last-dist"
+
+      - name: Build pinned LAST v1655 (other Linux/macOS)
+        if: runner.os != 'Windows' && matrix.primary != 'true'
         shell: bash
         run: |
           set -euo pipefail
@@ -208,14 +220,14 @@ jobs:
           RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
         run: |
           set -euo pipefail
-          runner_temp="${RUNNER_TEMP}"
+          package_tmp="${RUNNER_TEMP}"
           if command -v cygpath >/dev/null 2>&1; then
-            runner_temp="$(cygpath -u "${RUNNER_TEMP}")"
+            package_tmp="$(cygpath -u "${RUNNER_TEMP}")"
           fi
           scripts/package-release.sh \
             --target "${TARGET}" \
-            --synten-bin "${runner_temp}/cargo-target/${TARGET}/release/synten${EXE_EXT}" \
-            --last-dir "${runner_temp}/last-dist" \
+            --synten-bin "${package_tmp}/cargo-target/${TARGET}/release/synten${EXE_EXT}" \
+            --last-dir "${package_tmp}/last-dist" \
             --out-dir dist \
             --version "${RELEASE_VERSION}" \
             --smoke-test
@@ -275,17 +287,10 @@ jobs:
               --dry-run --offline --ignore-scripts --access public --tag "${NPM_TAG}"
             sha_cmd "${main_tgz}" > "dist/${main_tgz}.sha256"
 
-            if [[ ! -f "${RUNNER_TEMP}/last-dist/last-1655-source.tar.gz" ]]; then
-              echo "ERROR: missing GPLv3 corresponding source tarball last-1655-source.tar.gz" >&2
-              exit 1
-            fi
-            if [[ ! -f "${RUNNER_TEMP}/last-dist/last-1655-source.tar.gz.sha256" ]]; then
-              echo "ERROR: missing GPLv3 corresponding source checksum last-1655-source.tar.gz.sha256" >&2
-              exit 1
-            fi
-            cp "${RUNNER_TEMP}/last-dist/last-1655-source.tar.gz" dist/last-1655-source.tar.gz
-            cp "${RUNNER_TEMP}/last-dist/last-1655-source.tar.gz.sha256" dist/last-1655-source.tar.gz.sha256
-            cp scripts/build-last.sh dist/build-last.sh
+            # The packaged source and checksum must match the offline build's copies.
+            cmp dist/last-1655-source.tar.gz "${RUNNER_TEMP}/last-dist/last-1655-source.tar.gz"
+            cmp dist/last-1655-source.tar.gz.sha256 "${RUNNER_TEMP}/last-dist/last-1655-source.tar.gz.sha256"
+            cp "${RUNNER_TEMP}/build-last.sh" dist/build-last.sh
             chmod 0755 dist/build-last.sh
           else
             # Keep a single copy of the arch-independent launcher tarball from the primary leg
@@ -361,7 +366,7 @@ jobs:
           test -s "synten-${RELEASE_VERSION}.tgz"
 
           # Generate deterministic aggregated SHA256SUMS.txt
-          LC_ALL=C sh -c 'sha256sum *.tar.gz *.zip *.tgz build-last.sh > SHA256SUMS.txt'
+          LC_ALL=C sh -c 'sha256sum synten-*.tar.gz *.zip *.tgz last-1655-source.tar.gz last-1655-source.tar.gz.sha256 build-last.sh > SHA256SUMS.txt'
           cat SHA256SUMS.txt
           sha256sum -c SHA256SUMS.txt
 

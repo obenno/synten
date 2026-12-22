@@ -85,17 +85,11 @@ pub fn default_cpus() -> usize {
 
 /// Guards relative paths beginning with `-` by prefixing `./` so upstream LAST's `getopt`
 /// parser cannot misinterpret a filename or cache prefix as an option flag or stdin `-`.
-/// On Windows, also strips short `\\?\` verbatim prefixes so MinGW/CRT file APIs accept the path.
+/// On Windows, also strips `\\?\` when the equivalent short path is safe for MinGW/CRT.
 fn safe_cli_path(path: &Path) -> Cow<'_, Path> {
     #[cfg(windows)]
-    {
-        if let Some(s) = path.to_str() {
-            if let Some(stripped) = strip_windows_verbatim_str(s) {
-                if stripped.len() < 248 {
-                    return Cow::Owned(PathBuf::from(stripped));
-                }
-            }
-        }
+    if let Some(stripped) = path.to_str().and_then(strip_windows_verbatim_str) {
+        return Cow::Owned(PathBuf::from(stripped));
     }
     if path.is_relative() && path.as_os_str().as_encoded_bytes().starts_with(b"-") {
         Cow::Owned(Path::new(".").join(path))
@@ -513,36 +507,60 @@ fn find_binary_in_explicit_dir(
 
 /// Strips Windows verbatim path prefixes (`\\?\C:\...` -> `C:\...`, `\\?\UNC\srv\sh` -> `\\srv\sh`)
 /// when handing canonicalized paths to external C/MinGW subprocesses (`lastdb.exe`/`lastal.exe`)
-/// whose CRT file APIs may reject `\\?\` prefixes. Leaves device/volume paths untouched.
-#[cfg_attr(not(windows), allow(dead_code))]
+/// whose CRT file APIs may reject `\\?\` prefixes. Keep paths whose Win32 meaning would change.
+#[cfg(any(windows, test))]
 fn strip_windows_verbatim_str(raw: &str) -> Option<String> {
-    if let Some(unc_rest) = raw.strip_prefix(r"\\?\UNC\") {
-        if !unc_rest.is_empty() {
-            return Some(format!(r"\\{unc_rest}"));
+    let stripped = if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        if unc.is_empty() {
+            return None;
         }
-    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        format!(r"\\{unc}")
+    } else {
+        let rest = raw.strip_prefix(r"\\?\")?;
         let bytes = rest.as_bytes();
-        if bytes.len() >= 3
-            && bytes[0].is_ascii_alphabetic()
-            && bytes[1] == b':'
-            && (bytes[2] == b'\\' || bytes[2] == b'/')
+        if bytes.len() < 3
+            || !bytes[0].is_ascii_alphabetic()
+            || bytes[1] != b':'
+            || !matches!(bytes[2], b'\\' | b'/')
         {
-            return Some(rest.to_string());
+            return None;
+        }
+        rest.to_owned()
+    };
+    if stripped.len() >= 248 {
+        return None;
+    }
+    // Check raw components before Path can normalize `.` or `..`. DOS device
+    // names remain reserved with extensions and even superscript port digits.
+    for part in stripped.split(['\\', '/']) {
+        if part.ends_with(['.', ' ']) {
+            return None;
+        }
+        let stem = part
+            .split(['.', ':'])
+            .next()?
+            .trim_end_matches(' ')
+            .to_ascii_uppercase();
+        let port = stem
+            .strip_prefix("COM")
+            .or_else(|| stem.strip_prefix("LPT"));
+        if matches!(
+            stem.as_str(),
+            "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+        ) || matches!(
+            port,
+            Some("1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³")
+        ) {
+            return None;
         }
     }
-    None
+    Some(stripped)
 }
 
 fn normalize_executable_dir(path: PathBuf) -> PathBuf {
     #[cfg(windows)]
-    {
-        if let Some(s) = path.to_str() {
-            if let Some(stripped) = strip_windows_verbatim_str(s) {
-                if stripped.len() < 248 {
-                    return PathBuf::from(stripped);
-                }
-            }
-        }
+    if let Some(stripped) = path.to_str().and_then(strip_windows_verbatim_str) {
+        return PathBuf::from(stripped);
     }
     path
 }
@@ -1524,6 +1542,36 @@ mod tests {
         );
         assert_eq!(strip_windows_verbatim_str(r"C:\Users\bio\bin"), None);
         assert_eq!(strip_windows_verbatim_str("/usr/local/bin"), None);
+    }
+
+    #[test]
+    fn strip_windows_verbatim_str_preserves_paths_win32_would_reinterpret() {
+        for prefix in [r"\\?\C:\", r"\\?\UNC\server\share\"] {
+            for suffix in [
+                "NUL.pep",
+                r"con\bin",
+                "Aux.txt",
+                "PrN .cds",
+                "CoM1.fa",
+                "lpT9",
+                "COM²",
+                r"foo.\bin",
+                "bar ",
+                r".\bin",
+                r"dir\..\bin",
+            ] {
+                let path = format!("{prefix}{suffix}");
+                assert_eq!(strip_windows_verbatim_str(&path), None, "{path}");
+            }
+        }
+        assert_eq!(
+            strip_windows_verbatim_str(r"\\?\C:\data sets\com10\null.pep").as_deref(),
+            Some(r"C:\data sets\com10\null.pep")
+        );
+        assert_eq!(
+            strip_windows_verbatim_str(&format!(r"\\?\C:\{}", "a".repeat(245))),
+            None
+        );
     }
 
     #[test]

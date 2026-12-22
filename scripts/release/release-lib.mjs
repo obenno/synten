@@ -575,14 +575,23 @@ export function verifyWindowsPeImports(objdumpOutput, label = "binary") {
     throw new Error(`${label}: empty objdump output`);
   }
 
-  const dllMatches = [...objdumpOutput.matchAll(/^\s*DLL Name:\s+(\S+)\s*$/gim)];
-  if (dllMatches.length === 0) {
+  // Inspect the whole record, including spaces in names. Never consume a
+  // newline as whitespace after an empty DLL Name field.
+  const imports = new Set();
+  for (const [line] of objdumpOutput.matchAll(/^[ \t]*DLL[ \t]+Name\b[^\n]*/gim)) {
+    const record = /^[ \t]*DLL Name:[ \t](\S.*)\r?$/i.exec(line);
+    if (!record) {
+      throw new Error(`${label}: malformed DLL Name record in objdump output: ${line}`);
+    }
+    imports.add(record[1]);
+  }
+  const dlls = [...imports];
+  if (dlls.length === 0) {
     throw new Error(
       `${label}: no DLL Name imports found in objdump output (fail-closed PE import check)`,
     );
   }
 
-  const dlls = [...new Set(dllMatches.map((m) => m[1]))];
   const forbidden = dlls.filter((dll) => {
     const lower = dll.toLowerCase();
     return !ALLOWED_WINDOWS_SYSTEM_DLLS.has(lower) && !ALLOWED_WINDOWS_APISET_RE.test(lower);
@@ -893,9 +902,9 @@ function runVerifyBinaries(args) {
         const objdumpRes = spawnSync(
           "objdump",
           ["-p", binPath],
-          { encoding: "utf8", env: { ...process.env, LC_ALL: "C" } },
+          { encoding: "utf8", env: { ...process.env, LC_ALL: "C" }, maxBuffer: 64 * 1024 * 1024 },
         );
-        if (objdumpRes.status !== 0) {
+        if (objdumpRes.error || objdumpRes.status !== 0) {
           throw new Error(
             `objdump -p failed on bin/${binName}: ${formatSpawnFailure(objdumpRes)}`,
           );

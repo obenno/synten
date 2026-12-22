@@ -54,11 +54,17 @@ For every tagged release on `https://github.com/obenno/synten/releases`:
 3. Include `build-last.sh` (copied from `scripts/build-last.sh`) directly
    inside every standalone archive and npm platform package, as well as in the
    tagged repository tree and referenced in `NOTICE` and `LAST_BUILD_INFO.txt`.
-4. Verify offline reproducibility from the published source tarball:
+4. The primary Linux release job verifies the checksum and builds LAST once,
+   offline, using the exported archive and a copy of `build-last.sh` outside
+   the checkout. It compares the build's archive and checksum to the release
+   assets before upload. To repeat this check with the three downloaded assets:
    ```bash
-   scripts/build-last.sh \
+   (cd dist && sha256sum -c last-1655-source.tar.gz.sha256)
+   bash dist/build-last.sh \
      --source-tarball dist/last-1655-source.tar.gz \
      --out-dir /tmp/last-rebuild-verify
+   cmp dist/last-1655-source.tar.gz /tmp/last-rebuild-verify/last-1655-source.tar.gz
+   cmp dist/last-1655-source.tar.gz.sha256 /tmp/last-rebuild-verify/last-1655-source.tar.gz.sha256
    ```
 
 ---

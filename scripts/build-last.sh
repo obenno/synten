@@ -11,6 +11,8 @@ readonly PATCH_FILES=(
   "0001-win32-filemap.patch"
   "0002-win32-binary-stdout.patch"
 )
+readonly PATCH_ASSETS=(PATCHES.txt "${PATCH_FILES[@]}" win32-utf8.manifest win32-lastdb.rc win32-lastal.rc)
+readonly PATCH_TARGETS=(src/fileMap.cc src/lastdb.cc src/lastal.cc)
 readonly PATCH_LIST="0001-win32-filemap.patch,0002-win32-binary-stdout.patch"
 
 OUT_DIR=""
@@ -33,13 +35,17 @@ Corresponding Source tarball with SHA-256 checksum for Linux, macOS, and Windows
 Options:
   --out-dir <DIR>              Install bin/lastdb[.exe], bin/lastal[.exe],
                                COPYING.GPL-3.0, LAST_BUILD_INFO.txt, and
-                               (when source is git or tarball)
+                               (for git or an already-patched tarball)
                                last-1655-source.tar.gz (+ .sha256) into <DIR>
   --source-tarball-out <PATH>  Export deterministic corresponding source tarball
                                to an explicit path (default: <out-dir>/last-1655-source.tar.gz)
                                + <PATH>.sha256
   --source-tarball <PATH>      Build offline from an existing corresponding source tarball
+                               (requires patch to verify applied changes).
+                               Legacy unpatched input requires repository patches;
+                               it can be built but cannot be re-exported.
   --source-dir <DIR>           Build offline from an existing LAST checkout/source directory
+                               Git inputs use the pinned commit, ignoring local changes.
   --jobs <N>                   Parallel make jobs (default: CPU count)
   --verify-only                Fetch/verify pinned source and patches without compiling
   -h, --help                   Show this help message
@@ -237,25 +243,41 @@ verify_git_commit() {
   fi
 }
 
+verify_patch_assets() {
+  local dir="$1" fname
+  for fname in "${PATCH_ASSETS[@]}"; do
+    [ -f "$dir/$fname" ] && [ -s "$dir/$fname" ] || die "missing or empty patch asset: $dir/$fname"
+  done
+}
+
 apply_synten_patches_if_needed() {
-  local dir="$1"
-  if [ -f "${dir}/synten-patches/PATCHES.txt" ]; then
+  local dir="$1" patch_dir="$1/synten-patches" fname
+  command -v patch >/dev/null 2>&1 || die "patch is required to apply or verify Win32 portability patches"
+  if [ -d "$patch_dir" ]; then
+    verify_patch_assets "$patch_dir"
+    # Reverse in a disposable copy. -f disables automatic direction guessing:
+    # pristine sources must never pass this check by applying a patch forward.
+    local check_dir="${WORK_ROOT}/check-patches"
+    mkdir -p "$check_dir/src"
+    for fname in "${PATCH_TARGETS[@]}"; do
+      cp "$dir/$fname" "$check_dir/$fname"
+    done
+    for fname in "${PATCH_FILES[@]}"; do
+      patch -d "$check_dir" -p1 -s -f -R -F 0 < "$patch_dir/$fname" || die "patch not applied: $fname"
+    done
     return 0
   fi
 
-  local patch_dir
   patch_dir="$(locate_patch_dir)" || die "could not locate scripts/patches/last-${LAST_VERSION}; if running bundled build-last.sh outside a synten clone, download last-${LAST_VERSION}-source.tar.gz from ${CORRESPONDING_SOURCE_URL} and pass --source-tarball last-${LAST_VERSION}-source.tar.gz"
-  command -v patch >/dev/null 2>&1 || die "patch is required to apply Win32 portability patches"
-
-  local fname p
+  verify_patch_assets "$patch_dir"
   for fname in "${PATCH_FILES[@]}"; do
-    p="${patch_dir}/${fname}"
-    [ -f "$p" ] || die "missing expected patch file: ${p}"
-    patch -d "$dir" -p1 -s < "$p"
+    patch -d "$dir" -p1 -s -f -F 0 < "$patch_dir/$fname"
   done
 
   mkdir -p "${dir}/synten-patches"
-  cp "${patch_dir}/"* "${dir}/synten-patches/"
+  for fname in "${PATCH_ASSETS[@]}"; do
+    cp "$patch_dir/$fname" "${dir}/synten-patches/"
+  done
   if [ -n "$SOURCE_TARBALL" ]; then
     PATCHED_FROM_TARBALL=1
   fi
@@ -297,37 +319,40 @@ if [ -n "$SOURCE_TARBALL" ]; then
     [ -n "$first_dir" ] || die "could not locate source directory inside tarball: $SOURCE_TARBALL"
     SRC_WORK="$first_dir"
   fi
-  verify_source_layout "$SRC_WORK"
-  apply_synten_patches_if_needed "$SRC_WORK"
 elif [ -n "$SOURCE_DIR" ]; then
   [ -d "$SOURCE_DIR" ] || die "source directory not found: $SOURCE_DIR"
   SRC_WORK="${WORK_ROOT}/src-copy"
-  cp -R "$SOURCE_DIR" "$SRC_WORK"
-  if [ -d "${SRC_WORK}/.git" ]; then
+  if [ -e "${SOURCE_DIR}/.git" ]; then
+    export GIT_ALLOW_PROTOCOL="file" GIT_NO_LAZY_FETCH=1
+    verify_git_commit "$SOURCE_DIR"
+    # Copy only Git objects, never the caller's index, edits or untracked files.
+    git clone -q --local --no-hardlinks --no-checkout -- "$SOURCE_DIR" "$SRC_WORK"
     IS_GIT_CHECKOUT=1
-    verify_git_commit "$SRC_WORK"
+  else
+    cp -R "$SOURCE_DIR" "$SRC_WORK"
   fi
-  verify_source_layout "$SRC_WORK"
-  apply_synten_patches_if_needed "$SRC_WORK"
 else
   command -v git >/dev/null 2>&1 || die "git is required to fetch upstream LAST"
   SRC_WORK="${WORK_ROOT}/last-git"
   mkdir -p "$SRC_WORK"
   git -C "$SRC_WORK" init -q
-  git -C "$SRC_WORK" config core.autocrlf false
-  git -C "$SRC_WORK" config core.eol lf
   if ! git -C "$SRC_WORK" fetch -q --depth 1 "$LAST_REPO" "$LAST_COMMIT" 2>/dev/null; then
     git -C "$SRC_WORK" fetch -q "$LAST_REPO"
   fi
-  git -C "$SRC_WORK" -c core.autocrlf=false -c core.eol=lf checkout -q "$LAST_COMMIT"
   IS_GIT_CHECKOUT=1
-  verify_git_commit "$SRC_WORK"
-  verify_source_layout "$SRC_WORK"
-  apply_synten_patches_if_needed "$SRC_WORK"
 fi
+if [ "$IS_GIT_CHECKOUT" -eq 1 ]; then
+  git -C "$SRC_WORK" config core.autocrlf false
+  git -C "$SRC_WORK" config core.eol lf
+  git -C "$SRC_WORK" -c core.hooksPath=/dev/null checkout -q --detach "$LAST_COMMIT"
+  verify_git_commit "$SRC_WORK"
+fi
+verify_source_layout "$SRC_WORK"
+apply_synten_patches_if_needed "$SRC_WORK"
 
 EFFECTIVE_TARBALL_OUT="$SOURCE_TARBALL_OUT"
-if [ -z "$EFFECTIVE_TARBALL_OUT" ] && [ -n "$OUT_DIR" ] && [ "$VERIFY_ONLY" -eq 0 ]; then
+if [ -z "$EFFECTIVE_TARBALL_OUT" ] && [ -n "$OUT_DIR" ] && [ "$VERIFY_ONLY" -eq 0 ] &&
+   [ "$PATCHED_FROM_TARBALL" -eq 0 ]; then
   if [ "$IS_GIT_CHECKOUT" -eq 1 ] || [ -n "$SOURCE_TARBALL" ]; then
     EFFECTIVE_TARBALL_OUT="${OUT_DIR}/last-${LAST_VERSION}-source.tar.gz"
   fi
@@ -338,7 +363,7 @@ if [ -n "$EFFECTIVE_TARBALL_OUT" ]; then
   TMP_TARBALL="${WORK_ROOT}/export.tar.gz"
   if [ "$IS_GIT_CHECKOUT" -eq 1 ]; then
     COMMIT_DATE="$(git -C "$SRC_WORK" show -s --format=%cI "$LAST_COMMIT")"
-    git -C "$SRC_WORK" -c core.autocrlf=false -c core.eol=lf add -A
+    git -C "$SRC_WORK" add -f -- "${PATCH_TARGETS[@]}" "${PATCH_ASSETS[@]/#/synten-patches/}"
     if ! git -C "$SRC_WORK" diff --cached --quiet; then
       GIT_AUTHOR_NAME="synten release" \
       GIT_AUTHOR_EMAIL="noreply@obenno.github.io" \
@@ -396,9 +421,6 @@ if is_windows_host; then
   command -v "$WINDRES_BIN" >/dev/null 2>&1 || die "Windows resource compiler '$WINDRES_BIN' not found on PATH"
 
   RES_DIR="${SRC_WORK}/synten-patches"
-  [ -f "${RES_DIR}/win32-lastdb.rc" ] || die "missing ${RES_DIR}/win32-lastdb.rc"
-  [ -f "${RES_DIR}/win32-lastal.rc" ] || die "missing ${RES_DIR}/win32-lastal.rc"
-  [ -f "${RES_DIR}/win32-utf8.manifest" ] || die "missing ${RES_DIR}/win32-utf8.manifest"
 
   "$WINDRES_BIN" -O coff -c 65001 -I "$RES_DIR" "${RES_DIR}/win32-lastdb.rc" -o "${SRC_WORK}/src/win32-lastdb.o"
   "$WINDRES_BIN" -O coff -c 65001 -I "$RES_DIR" "${RES_DIR}/win32-lastal.rc" -o "${SRC_WORK}/src/win32-lastal.o"

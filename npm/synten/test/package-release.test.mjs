@@ -74,9 +74,11 @@ if (args[0] === "ortholog") {
   const s = args[2];
   let outDir = ".";
   let dbtype = "";
+  let compress = "auto";
   for (let i = 3; i < args.length; i++) {
     if (args[i] === "--out-dir") outDir = args[++i];
     else if (args[i] === "--dbtype") dbtype = args[++i];
+    else if (args[i] === "--compress") compress = args[++i];
     else if (args[i] === "--cpus" || args[i] === "--cache-dir") i++;
   }
   if (dbtype) {
@@ -93,6 +95,10 @@ if (args[0] === "ortholog") {
     }
   }
   fs.mkdirSync(outDir, { recursive: true });
+  if (dbtype && compress === "none") {
+    const eol = process.env.MOCK_CRLF ? "\\r\\n" : "\\n";
+    fs.writeFileSync(path.join(outDir, q + "." + s + ".last"), "Q1\\tS1" + eol);
+  }
   fs.writeFileSync(path.join(outDir, q + "." + s + ".anchors"), "###\\n" + q + "1\\t" + s + "1\\t100\\n");
   fs.writeFileSync(path.join(outDir, q + "." + s + ".lifted.anchors"), "###\\n" + q + "1\\t" + s + "1\\t100\\n");
   process.exit(0);
@@ -124,6 +130,113 @@ function listTarEntries(archivePath) {
     .map((line) => line.replace(/^\.\//, "").trim())
     .filter(Boolean);
 }
+
+// Tiny offline LAST substitute: real patch, make and tar; no upstream source or compiler.
+function stageLastSource(t) {
+  const dir = makeTempDir(t);
+  const source = path.join(dir, "last-1655");
+  const patches = path.join(dir, "patches", "last-1655");
+  const archive = path.join(dir, "last-1655-source.tar.gz");
+  fs.copyFileSync(path.join(REPO_ROOT, "scripts/build-last.sh"), path.join(dir, "build-last.sh"));
+  fs.cpSync(path.join(REPO_ROOT, "scripts/patches/last-1655"), patches, { recursive: true });
+  fs.mkdirSync(path.join(source, "src"), { recursive: true });
+  fs.writeFileSync(path.join(source, "COPYING.txt"), "pinned\n");
+  const patch = (name) => {
+    fs.writeFileSync(path.join(source, "src", name), "original\n");
+    return `--- a/src/${name}\n+++ b/src/${name}\n@@ -1 +1 @@\n-original\n+patched\n`;
+  };
+  fs.writeFileSync(path.join(patches, "0001-win32-filemap.patch"), patch("fileMap.cc"));
+  fs.writeFileSync(path.join(patches, "0002-win32-binary-stdout.patch"), patch("lastal.cc") + patch("lastdb.cc"));
+  fs.writeFileSync(path.join(source, "src/makefile"), `../bin/lastdb ../bin/lastal:
+\tfor file in *.cc; do grep -qx patched "$$file" || exit 1; done
+\tprintf '#!/bin/sh\\necho LAST 1655\\n' > $@
+\tchmod +x $@
+`);
+  const pack = () => {
+    const res = spawnSync("tar", ["-czf", archive, "last-1655"], { cwd: dir, encoding: "utf8" });
+    assert.equal(res.status, 0, res.stderr);
+  };
+  const run = (...args) => spawnSync("bash", ["build-last.sh", ...args], {
+    cwd: dir, encoding: "utf8",
+    env: { ...process.env, PATH: `${dir}:${process.env.PATH}`, CXX: "true", GIT_ALLOW_PROTOCOL: "file" },
+  });
+  return { dir, source, patches, archive, pack, run };
+}
+
+test("build-last.sh isolates a dirty git source and stages only patched files and resources", (t) => {
+  const { dir, source, patches, run } = stageLastSource(t);
+  const dirty = path.join(dir, "dirty checkout");
+  fs.cpSync(source, dirty, { recursive: true });
+  fs.mkdirSync(path.join(dirty, ".git"));
+  fs.writeFileSync(path.join(dirty, "COPYING.txt"), "local edit");
+  fs.writeFileSync(path.join(dirty, "notes.txt"), "private");
+  fs.writeFileSync(path.join(patches, "notes.txt"), "unreleased");
+  // Mock the pinned object store with the pristine fixture, rejecting fetches.
+  writeExec(path.join(dir, "git"), `#!/usr/bin/env bash
+case "$*" in
+  *" rev-parse HEAD") echo 74853097e479949c45736906b87b1ec9b1bd14a2 ;;
+  clone*--local*--no-checkout*) cp -R last-1655 "\${!#}" ;;
+  *" config "*|*" checkout "*--detach*|*" show "*|*" diff "*) ;;
+  *" add "*) printf '%s\\n' "$@" > staged ;;
+  *" archive "*) tar -C "$2" -cf - . ;;
+  *) exit 2 ;;
+esac
+`);
+  const res = run("--source-dir", dirty, "--out-dir", "out");
+  assert.equal(res.status, 0, res.stderr);
+  assert.equal(fs.readFileSync(path.join(dir, "out/COPYING.GPL-3.0"), "utf8"), "pinned\n");
+  assert.equal(fs.readFileSync(path.join(dirty, "COPYING.txt"), "utf8"), "local edit");
+  assert.equal(fs.readFileSync(path.join(dirty, "notes.txt"), "utf8"), "private");
+  const files = listTarEntries(path.join(dir, "out/last-1655-source.tar.gz"));
+  assert.ok(!files.some((name) => name.endsWith("notes.txt")));
+  const staged = fs.readFileSync(path.join(dir, "staged"), "utf8").trim().split("\n");
+  assert.deepEqual(staged.slice(staged.indexOf("--") + 1).sort(),
+    files.filter((name) => name.endsWith(".cc") || /^synten-patches\/.+/.test(name)).sort());
+});
+
+test("build-last.sh builds legacy tarballs without re-exporting pristine source", (t) => {
+  const { dir, archive, pack, run } = stageLastSource(t);
+  pack();
+  const res = run("--source-tarball", archive, "--out-dir", "out");
+  assert.equal(res.status, 0, res.stderr);
+  assert.ok(fs.existsSync(path.join(dir, "out/bin/lastal")));
+  assert.ok(!fs.readdirSync(path.join(dir, "out")).some((name) => name.includes("source.tar.gz")));
+  const refused = run("--source-tarball", archive, "--source-tarball-out", "bad.tar.gz");
+  assert.notEqual(refused.status, 0);
+  assert.match(refused.stderr, /refusing to re-export unpatched/);
+  assert.ok(!fs.existsSync(path.join(dir, "bad.tar.gz")));
+});
+
+test("build-last.sh verifies both raw and applied patches in bundled offline source", (t) => {
+  const { dir, source, patches, archive, pack, run } = stageLastSource(t);
+  const bundled = path.join(source, "synten-patches");
+  const reject = (message) => {
+    const result = run("--source-dir", source, "--verify-only");
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, message);
+  };
+  fs.mkdirSync(bundled);
+  fs.copyFileSync(path.join(patches, "PATCHES.txt"), path.join(bundled, "PATCHES.txt"));
+  reject(/missing or empty patch asset/);
+  fs.cpSync(patches, bundled, { recursive: true });
+  reject(/patch not applied: 0001/);
+  fs.writeFileSync(path.join(source, "src/fileMap.cc"), "patched\n");
+  fs.writeFileSync(path.join(source, "src/lastdb.cc"), "patched\n");
+  reject(/patch not applied: 0002/);
+  fs.writeFileSync(path.join(source, "src/lastal.cc"), "patched\n");
+  for (const name of fs.readdirSync(patches)) {
+    fs.unlinkSync(path.join(bundled, name));
+    reject(/missing or empty patch asset/);
+    fs.copyFileSync(path.join(patches, name), path.join(bundled, name));
+  }
+  pack();
+  fs.rmSync(patches, { recursive: true });
+  const checked = run("--source-tarball", archive, "--verify-only");
+  assert.equal(checked.status, 0, checked.stderr);
+  const built = run("--source-tarball", archive, "--out-dir", "out");
+  assert.equal(built.status, 0, built.stderr);
+  assert.deepEqual(fs.readFileSync(path.join(dir, "out/last-1655-source.tar.gz")), fs.readFileSync(archive));
+});
 
 test("package-release.sh --help prints usage and exits 0", () => {
   const res = spawnSync(PACKAGE_SCRIPT, ["--help"], { encoding: "utf8" });
@@ -308,6 +421,17 @@ test("package-release.sh assembles compliant archives, packs npm tarballs, and p
     pkgJsonBefore,
   );
   assert.equal(fs.existsSync(path.join(repo, "npm", "synten", "LICENSE-MIT")), false);
+});
+
+test("package-release.sh rejects CRLF in raw live LAST output even with valid anchors", (t) => {
+  const dir = makeTempDir(t);
+  const { repo, lastDir, syntenBin } = stageMockRepo(dir);
+  const res = spawnSync(path.join(repo, "scripts", "package-release.sh"), [
+    "--target", "x86_64-unknown-linux-gnu", "--synten-bin", syntenBin,
+    "--last-dir", lastDir, "--out-dir", path.join(dir, "out"), "--smoke-test",
+  ], { encoding: "utf8", env: { ...process.env, MOCK_CRLF: "1" } });
+  assert.notEqual(res.status, 0);
+  assert.match(res.stderr, /Q\.S\.last must use LF/);
 });
 
 test("package-release.sh assembles compliant Windows .zip archive and win32-x64 npm tarball", (t) => {
