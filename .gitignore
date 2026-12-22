@@ -18,3 +18,8 @@
 *.suf
 *.bck
 *.ssp
+
+# Isolated documentation site build/dependencies
+/website/node_modules/
+/website/dist/
+/website/.astro/

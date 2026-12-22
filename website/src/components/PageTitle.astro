@@ -1,0 +1,54 @@
+---
+import Default from "@astrojs/starlight/components/PageTitle.astro";
+
+const route = Astro.locals.starlightRoute;
+const isSplash = route?.entry?.data?.template === "splash";
+const base = import.meta.env.BASE_URL.replace(/\/$/, "");
+const pathname = Astro.url.pathname.replace(/\/$/, "");
+const relSlug = pathname.startsWith(base) ? pathname.slice(base.length).replace(/^\//, "") : pathname.replace(/^\//, "");
+const mdHref = relSlug ? `${base}/${relSlug}.md` : `${base}/index.md`;
+---
+
+<Default><slot /></Default>
+{
+  !isSplash && (
+    <div class="synten-md-bar" data-pagefind-ignore>
+      <button
+        type="button"
+        class="synten-md-btn"
+        data-copy-md={mdHref}
+        aria-label="Copy this page as Markdown"
+      >
+        Copy as Markdown
+      </button>
+      <a class="synten-md-btn" href={mdHref}>
+        View raw .md
+      </a>
+    </div>
+  )
+}
+
+<script>
+  for (const btn of document.querySelectorAll("button[data-copy-md]")) {
+    btn.addEventListener("click", async () => {
+      const href = btn.getAttribute("data-copy-md");
+      if (!href) return;
+      const original = btn.textContent ?? "Copy as Markdown";
+      try {
+        const res = await fetch(href);
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const text = await res.text();
+        await navigator.clipboard.writeText(text);
+        btn.textContent = "Copied Markdown";
+        window.setTimeout(() => {
+          btn.textContent = original;
+        }, 1800);
+      } catch {
+        btn.textContent = "Copy failed";
+        window.setTimeout(() => {
+          btn.textContent = original;
+        }, 1800);
+      }
+    });
+  }
+</script>

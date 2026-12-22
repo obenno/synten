@@ -6,9 +6,11 @@ rust-version = "1.85"
 description = "Native Rust comparative-genomics synteny engine reproducing JCVI's MCscan workflow with upstream LAST"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/obenno/synten"
+documentation = "https://obenno.github.io/synten/"
 readme = "README.md"
 exclude = [
     "npm/**",
+    "website/**",
     "scripts/**",
     "docs/benchmarks/**",
     "docs/dev-log/**",

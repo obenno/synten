@@ -1,0 +1,147 @@
+---
+import Default from "@astrojs/starlight/components/Head.astro";
+
+const base = import.meta.env.BASE_URL.replace(/\/$/, "");
+const pathname = Astro.url.pathname.replace(/\/$/, "");
+const relSlug = pathname.startsWith(base) ? pathname.slice(base.length).replace(/^\//, "") : pathname.replace(/^\//, "");
+const mdPath = relSlug ? `${base}/${relSlug}.md` : `${base}/index.md`;
+const mdUrl = Astro.site ? new URL(mdPath, Astro.site).href : mdPath;
+---
+
+<Default><slot /></Default>
+<link rel="alternate" type="text/markdown" href={mdUrl} />
+
+<script>
+  const LIGHT_VARS = {
+    background: "#ffffff",
+    primaryColor: "#d6f5f0",
+    primaryTextColor: "#0f1b24",
+    primaryBorderColor: "#0d7a72",
+    secondaryColor: "#edf3f6",
+    secondaryTextColor: "#0f1b24",
+    secondaryBorderColor: "#576c7d",
+    tertiaryColor: "#f8fafb",
+    tertiaryTextColor: "#0f1b24",
+    tertiaryBorderColor: "#8ca0b0",
+    lineColor: "#364958",
+    textColor: "#0f1b24",
+    edgeLabelBackground: "#ffffff",
+    clusterBkg: "#f1f5f8",
+    clusterBorder: "#8ca0b0",
+  };
+
+  const DARK_VARS = {
+    background: "#111b25",
+    primaryColor: "#0d3b37",
+    primaryTextColor: "#f1f6f9",
+    primaryBorderColor: "#2dd4bf",
+    secondaryColor: "#162432",
+    secondaryTextColor: "#f1f6f9",
+    secondaryBorderColor: "#4d6174",
+    tertiaryColor: "#0b1117",
+    tertiaryTextColor: "#dce6ee",
+    tertiaryBorderColor: "#233242",
+    lineColor: "#8296a8",
+    textColor: "#f1f6f9",
+    edgeLabelBackground: "#111b25",
+    clusterBkg: "#0b1117",
+    clusterBorder: "#233242",
+  };
+
+  function getTheme() {
+    return document.documentElement.dataset.theme === "light" ? "light" : "dark";
+  }
+
+  function extractSource(pre: Element): string {
+    const lines = pre.querySelectorAll(".ec-line .code");
+    if (lines.length > 0) {
+      return Array.from(lines, (el) => el.textContent ?? "")
+        .join("\n")
+        .trim();
+    }
+    return (pre.textContent ?? "").trim();
+  }
+
+  async function renderAllMermaid() {
+    const codePres = Array.from(
+      document.querySelectorAll<HTMLElement>(
+        '.expressive-code pre[data-language="mermaid"]',
+      ),
+    );
+    const existingFigures = Array.from(
+      document.querySelectorAll<HTMLElement>(
+        "figure.synten-mermaid[data-mermaid-source]",
+      ),
+    );
+
+    if (codePres.length === 0 && existingFigures.length === 0) {
+      return;
+    }
+
+    const targets: HTMLElement[] = [...existingFigures];
+    for (const pre of codePres) {
+      const source = extractSource(pre);
+      if (!source) continue;
+      const wrapper = pre.closest(".expressive-code") ?? pre;
+      const fig = document.createElement("figure");
+      fig.className = "synten-mermaid";
+      fig.dataset.mermaidSource = source;
+      fig.setAttribute("role", "img");
+      fig.setAttribute("aria-label", "Architecture and workflow diagram");
+      wrapper.replaceWith(fig);
+      targets.push(fig);
+    }
+
+    const { default: mermaid } = await import("mermaid");
+    const theme = getTheme();
+    mermaid.initialize({
+      startOnLoad: false,
+      securityLevel: "strict",
+      theme: "base",
+      themeVariables: theme === "light" ? LIGHT_VARS : DARK_VARS,
+      fontFamily: "var(--sl-font, system-ui, -apple-system, sans-serif)",
+      fontSize: 15,
+      flowchart: {
+        padding: 14,
+        nodeSpacing: 36,
+        rankSpacing: 44,
+        wrappingWidth: 320,
+        useMaxWidth: true,
+      },
+    });
+
+    let idx = 0;
+    for (const fig of targets) {
+      const src = fig.dataset.mermaidSource;
+      if (!src) continue;
+      const id = `synten-mmd-${theme}-${Date.now()}-${idx++}`;
+      try {
+        const { svg } = await mermaid.render(id, src);
+        fig.innerHTML = svg;
+      } catch (err) {
+        console.error("Mermaid render failed:", err);
+      }
+    }
+  }
+
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", () => {
+      void renderAllMermaid();
+    });
+  } else {
+    void renderAllMermaid();
+  }
+
+  let lastTheme = getTheme();
+  const observer = new MutationObserver(() => {
+    const nextTheme = getTheme();
+    if (nextTheme !== lastTheme) {
+      lastTheme = nextTheme;
+      void renderAllMermaid();
+    }
+  });
+  observer.observe(document.documentElement, {
+    attributes: true,
+    attributeFilter: ["data-theme"],
+  });
+</script>

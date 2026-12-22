@@ -1,0 +1,261 @@
+/* Bio-Lab Slate & Emerald Theme for synten */
+
+:root {
+  --sl-font: "IBM Plex Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --sl-font-mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+
+  /* Dark mode palette (deep blue-slate + luminous emerald-teal) */
+  --sl-color-white: #f1f6f9;
+  --sl-color-gray-1: #dce6ee;
+  --sl-color-gray-2: #b4c4d1;
+  --sl-color-gray-3: #8296a8;
+  --sl-color-gray-4: #4d6174;
+  --sl-color-gray-5: #233242;
+  --sl-color-gray-6: #131d28;
+  --sl-color-black: #0b1117;
+
+  --sl-color-bg: #0b1117;
+  --sl-color-bg-nav: #0f1720;
+  --sl-color-bg-sidebar: #0e151e;
+  --sl-color-bg-inline-code: #14212e;
+  --sl-color-hairline-light: #1a2735;
+  --sl-color-hairline-shade: #213142;
+
+  --sl-color-accent-low: #0a332f;
+  --sl-color-accent: #14b8a6;
+  --sl-color-accent-high: #5eead4;
+
+  --synten-hero-grid: rgba(94, 234, 212, 0.06);
+  --synten-hero-glow: rgba(20, 184, 166, 0.16);
+  --synten-surface-elevated: #111b25;
+  --synten-table-head: #111c27;
+  --synten-table-hover: rgba(20, 184, 166, 0.06);
+  --synten-code-border: rgba(94, 234, 212, 0.16);
+}
+
+:root[data-theme="light"] {
+  /* Light mode palette (crisp cool alabaster + laboratory emerald-teal) */
+  --sl-color-white: #0f1b24;
+  --sl-color-gray-1: #1c2c38;
+  --sl-color-gray-2: #364958;
+  --sl-color-gray-3: #576c7d;
+  --sl-color-gray-4: #8ca0b0;
+  --sl-color-gray-5: #cedbe3;
+  --sl-color-gray-6: #edf3f6;
+  --sl-color-gray-7: #f5f8fa;
+  --sl-color-black: #ffffff;
+
+  --sl-color-bg: #f8fafb;
+  --sl-color-bg-nav: #ffffff;
+  --sl-color-bg-sidebar: #f1f5f8;
+  --sl-color-bg-inline-code: #e8f1f3;
+  --sl-color-hairline-light: #e3ebf0;
+  --sl-color-hairline-shade: #d3dfe7;
+
+  --sl-color-accent-low: #d6f5f0;
+  --sl-color-accent: #0d7a72;
+  --sl-color-accent-high: #074c47;
+
+  --synten-hero-grid: rgba(13, 122, 114, 0.075);
+  --synten-hero-glow: rgba(13, 122, 114, 0.12);
+  --synten-surface-elevated: #ffffff;
+  --synten-table-head: #edf3f6;
+  --synten-table-hover: rgba(13, 122, 114, 0.05);
+  --synten-code-border: rgba(13, 122, 114, 0.18);
+}
+
+/* Header & navigation refinement */
+header.header {
+  border-bottom: 1px solid var(--sl-color-hairline-shade);
+  backdrop-filter: blur(10px);
+}
+
+.site-title {
+  font-weight: 700;
+  letter-spacing: -0.02em;
+}
+
+/* Typography hierarchy */
+.sl-markdown-content h1,
+.sl-markdown-content h2,
+.sl-markdown-content h3,
+.hero h1 {
+  letter-spacing: -0.022em;
+}
+
+.sl-markdown-content h2 {
+  padding-bottom: 0.35rem;
+  border-bottom: 1px solid var(--sl-color-hairline-light);
+}
+
+/* Splash hero: subtle genomic grid + emerald glow */
+[data-has-hero] .main-pane {
+  background-image:
+    radial-gradient(65% 420px at 22% 0%, var(--synten-hero-glow), transparent 72%),
+    linear-gradient(to right, var(--synten-hero-grid) 1px, transparent 1px),
+    linear-gradient(to bottom, var(--synten-hero-grid) 1px, transparent 1px);
+  background-size: 100% 520px, 32px 32px, 32px 32px;
+  background-repeat: no-repeat, repeat, repeat;
+  background-position: top center, top center, top center;
+}
+
+.hero h1 {
+  font-weight: 700;
+}
+
+.hero .tagline {
+  color: var(--sl-color-gray-2);
+  max-width: 54ch;
+}
+
+.sl-link-button.primary {
+  font-weight: 600;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.12);
+  transition: transform 120ms ease, filter 120ms ease;
+}
+
+.sl-link-button.primary:hover {
+  transform: translateY(-1px);
+  filter: brightness(1.06);
+}
+
+/* Feature cards */
+.card {
+  background: var(--synten-surface-elevated);
+  border: 1px solid var(--sl-color-hairline-shade);
+  border-radius: 0.65rem;
+  transition: border-color 140ms ease, transform 140ms ease, box-shadow 140ms ease;
+}
+
+.card:hover {
+  border-color: var(--sl-color-accent);
+  transform: translateY(-1px);
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.08);
+}
+
+.card .icon {
+  border-radius: 0.45rem;
+}
+
+/* Scientific data tables with horizontal scroll, balanced padding, and tabular numerals */
+.sl-markdown-content table {
+  display: block;
+  width: fit-content;
+  max-width: 100%;
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+  border-collapse: separate;
+  border-spacing: 0;
+  border: 1px solid var(--sl-color-hairline-shade);
+  border-radius: 0.5rem;
+  background: var(--synten-surface-elevated);
+  font-variant-numeric: tabular-nums;
+  font-size: 0.9rem;
+}
+
+.sl-markdown-content :is(th, td),
+.sl-markdown-content :is(th, td):first-child,
+.sl-markdown-content :is(th, td):last-child {
+  padding: 0.65rem 0.95rem;
+  vertical-align: top;
+}
+
+.sl-markdown-content th {
+  background: var(--synten-table-head);
+  color: var(--sl-color-white);
+  font-weight: 600;
+  white-space: nowrap;
+  border-bottom: 1px solid var(--sl-color-hairline-shade);
+}
+
+.sl-markdown-content td {
+  border-bottom: 1px solid var(--sl-color-hairline-light);
+}
+
+.sl-markdown-content td code {
+  white-space: nowrap;
+}
+
+.sl-markdown-content tbody tr:last-child td {
+  border-bottom: none;
+}
+
+.sl-markdown-content tbody tr:hover td {
+  background: var(--synten-table-hover);
+}
+
+/* Inline code badges */
+.sl-markdown-content :not(pre) > code {
+  border: 1px solid var(--synten-code-border);
+  border-radius: 0.3rem;
+  padding: 0.1rem 0.35rem;
+  font-size: 0.86em;
+}
+
+/* Blockquotes & research notice */
+.sl-markdown-content blockquote {
+  background: var(--synten-surface-elevated);
+  border: 1px solid var(--sl-color-hairline-shade);
+  border-radius: 0.5rem;
+  padding: 0.9rem 1.15rem;
+}
+
+/* Sidebar active indicator */
+nav.sidebar a[aria-current="page"] {
+  font-weight: 600;
+  border-radius: 0.4rem;
+}
+
+/* Copy-as-Markdown / Raw .md toolbar */
+.synten-md-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+  margin-top: 0.75rem;
+  font-size: 0.8125rem;
+}
+
+.synten-md-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  padding: 0.28rem 0.65rem;
+  border-radius: 0.4rem;
+  border: 1px solid var(--sl-color-hairline-shade);
+  background: var(--synten-surface-elevated);
+  color: var(--sl-color-gray-2);
+  text-decoration: none;
+  font-family: var(--sl-font);
+  font-size: 0.8125rem;
+  font-weight: 500;
+  line-height: 1.4;
+  cursor: pointer;
+  transition: border-color 120ms ease, color 120ms ease, background-color 120ms ease;
+}
+
+.synten-md-btn:hover,
+.synten-md-btn:focus-visible {
+  border-color: var(--sl-color-accent);
+  color: var(--sl-color-white);
+  background: var(--sl-color-accent-low);
+  outline: none;
+}
+
+/* Mermaid diagram container */
+.synten-mermaid {
+  margin: 1.5rem 0;
+  padding: 1.15rem;
+  border: 1px solid var(--sl-color-hairline-shade);
+  border-radius: 0.65rem;
+  background: var(--synten-surface-elevated);
+  overflow-x: auto;
+  text-align: center;
+}
+
+.synten-mermaid svg {
+  display: block;
+  margin: 0 auto;
+  max-width: 100%;
+  height: auto;
+}
