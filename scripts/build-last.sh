@@ -246,7 +246,9 @@ verify_git_commit() {
 verify_patch_assets() {
   local dir="$1" fname
   for fname in "${PATCH_ASSETS[@]}"; do
-    [ -f "$dir/$fname" ] && [ -s "$dir/$fname" ] || die "missing or empty patch asset: $dir/$fname"
+    if [ ! -f "$dir/$fname" ] || [ ! -s "$dir/$fname" ]; then
+      die "missing or empty patch asset: $dir/$fname"
+    fi
   done
 }
 
@@ -329,7 +331,8 @@ elif [ -n "$SOURCE_DIR" ]; then
     git clone -q --local --no-hardlinks --no-checkout -- "$SOURCE_DIR" "$SRC_WORK"
     IS_GIT_CHECKOUT=1
   else
-    cp -R "$SOURCE_DIR" "$SRC_WORK"
+    # Follow a symlink at the source root so patches only touch our copy.
+    cp -RH "$SOURCE_DIR" "$SRC_WORK"
   fi
 else
   command -v git >/dev/null 2>&1 || die "git is required to fetch upstream LAST"
@@ -351,10 +354,17 @@ verify_source_layout "$SRC_WORK"
 apply_synten_patches_if_needed "$SRC_WORK"
 
 EFFECTIVE_TARBALL_OUT="$SOURCE_TARBALL_OUT"
-if [ -z "$EFFECTIVE_TARBALL_OUT" ] && [ -n "$OUT_DIR" ] && [ "$VERIFY_ONLY" -eq 0 ] &&
-   [ "$PATCHED_FROM_TARBALL" -eq 0 ]; then
-  if [ "$IS_GIT_CHECKOUT" -eq 1 ] || [ -n "$SOURCE_TARBALL" ]; then
-    EFFECTIVE_TARBALL_OUT="${OUT_DIR}/last-${LAST_VERSION}-source.tar.gz"
+if [ -n "$OUT_DIR" ] && [ "$VERIFY_ONLY" -eq 0 ]; then
+  default_tarball="${OUT_DIR}/last-${LAST_VERSION}-source.tar.gz"
+  if [ "$PATCHED_FROM_TARBALL" -eq 1 ]; then
+    # Legacy builds cannot export matching source. Never leave stale assets beside them.
+    for asset in "$default_tarball" "${default_tarball}.sha256"; do
+      if [ -e "$asset" ] || [ -L "$asset" ]; then
+        die "refusing to build from unpatched --source-tarball with existing source asset: $asset; choose a clean --out-dir"
+      fi
+    done
+  elif [ -z "$EFFECTIVE_TARBALL_OUT" ] && { [ "$IS_GIT_CHECKOUT" -eq 1 ] || [ -n "$SOURCE_TARBALL" ]; }; then
+    EFFECTIVE_TARBALL_OUT="$default_tarball"
   fi
 fi
 
@@ -364,21 +374,22 @@ if [ -n "$EFFECTIVE_TARBALL_OUT" ]; then
   if [ "$IS_GIT_CHECKOUT" -eq 1 ]; then
     COMMIT_DATE="$(git -C "$SRC_WORK" show -s --format=%cI "$LAST_COMMIT")"
     git -C "$SRC_WORK" add -f -- "${PATCH_TARGETS[@]}" "${PATCH_ASSETS[@]/#/synten-patches/}"
+    ARCHIVE_COMMIT="$LAST_COMMIT"
     if ! git -C "$SRC_WORK" diff --cached --quiet; then
-      GIT_AUTHOR_NAME="synten release" \
-      GIT_AUTHOR_EMAIL="noreply@obenno.github.io" \
-      GIT_AUTHOR_DATE="$COMMIT_DATE" \
-      GIT_COMMITTER_NAME="synten release" \
-      GIT_COMMITTER_EMAIL="noreply@obenno.github.io" \
-      GIT_COMMITTER_DATE="$COMMIT_DATE" \
-        git -C "$SRC_WORK" \
-          -c commit.gpgsign=false \
-          -c core.autocrlf=false \
-          -c core.eol=lf \
-          -c core.hooksPath=/dev/null \
-          commit -q --no-verify -m "Apply synten Win32 #ifdef _WIN32 portability patches"
+      # Archive a dated commit object without moving HEAD or invoking hooks.
+      PATCHED_TREE="$(git -C "$SRC_WORK" write-tree)"
+      ARCHIVE_COMMIT="$(
+        GIT_AUTHOR_NAME="synten release" \
+        GIT_AUTHOR_EMAIL="noreply@obenno.github.io" \
+        GIT_AUTHOR_DATE="$COMMIT_DATE" \
+        GIT_COMMITTER_NAME="synten release" \
+        GIT_COMMITTER_EMAIL="noreply@obenno.github.io" \
+        GIT_COMMITTER_DATE="$COMMIT_DATE" \
+          git -C "$SRC_WORK" -c commit.gpgsign=false commit-tree "$PATCHED_TREE" \
+            -p "$LAST_COMMIT" -m "Apply synten Win32 #ifdef _WIN32 portability patches"
+      )"
     fi
-    git -C "$SRC_WORK" archive --format=tar --prefix="last-${LAST_VERSION}/" HEAD \
+    git -C "$SRC_WORK" archive --format=tar --prefix="last-${LAST_VERSION}/" "$ARCHIVE_COMMIT" \
       | gzip -n -9 > "$TMP_TARBALL"
   elif [ -n "$SOURCE_TARBALL" ]; then
     if [ "$PATCHED_FROM_TARBALL" -eq 1 ]; then

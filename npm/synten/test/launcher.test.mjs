@@ -219,7 +219,7 @@ test("resolveSynten gives actionable error on unsupported platforms", () => {
     (err) => {
       assert.match(err.message, /win32\/arm64/);
       assert.match(err.message, /Linux.*macOS.*Windows/i);
-      assert.match(err.message, /cargo install synten/i);
+      assert.ok(err.message.includes("cargo install --git https://github.com/obenno/synten.git --locked"));
       assert.match(err.message, /WSL/i);
       return true;
     },

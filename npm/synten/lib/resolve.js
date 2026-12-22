@@ -127,7 +127,7 @@ function formatMissingBinaryMessage(platform, arch, pkgName) {
     );
   }
   lines.push(
-    `  - On other targets: install via "cargo install synten" with external LAST (lastdb/lastal) on PATH or --last-dir, or run synten inside WSL (Linux).`,
+    `  - On other targets: install via "cargo install --git https://github.com/obenno/synten.git --locked" with external LAST (lastdb/lastal) on PATH or --last-dir, or run synten inside WSL (Linux).`,
   );
   lines.push(
     `  - Or point SYNTEN_BINARY_PATH to an existing native synten executable.`,

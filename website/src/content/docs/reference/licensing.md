@@ -9,10 +9,12 @@ description: Understand the MIT OR Apache-2.0 and GPL-3.0-or-later aggregate lic
 
 | Distribution | Included components | License | GPL binaries included |
 |---|---|---|---|
-| **Source repository / Cargo build** | `synten` Rust engine, CLI, permissive Rust crates | `MIT OR Apache-2.0` | None (`0` GPL files; audited via `cargo package --list`) |
+| **Packaged Cargo crate** | `synten` Rust engine, CLI, permissive Rust crates | `MIT OR Apache-2.0` | None (`0` GPL files; audited via `cargo package --list`) |
 | **Top-level npm package (`synten`)** | Thin JavaScript launcher (`bin/synten.js`, `lib/resolve.js`), `LICENSE-MIT`, `LICENSE-APACHE`, `NOTICE` | `MIT OR Apache-2.0` | None |
 | **Standalone release archives** (`synten-<ver>-<target>.(tar.gz\|zip)`) | `bin/synten[.exe]` + `bin/lastdb[.exe]`, `bin/lastal[.exe]` (LAST `v1655` + minimal `#ifdef _WIN32` patches) + full compliance bundle | Aggregate: `(MIT OR Apache-2.0) AND GPL-3.0-or-later` | Yes (invoked strictly as external OS subprocesses) |
 | **npm platform packages** (`synten-linux-*`, `synten-darwin-*`, `synten-win32-x64`) | `bin/synten[.exe]` + `bin/lastdb[.exe]`, `bin/lastal[.exe]` (LAST `v1655` + minimal `#ifdef _WIN32` patches) + full compliance bundle | Aggregate: `(MIT OR Apache-2.0) AND GPL-3.0-or-later` | Yes (invoked strictly as external OS subprocesses) |
+
+The repository includes `GPL-3.0-or-later` patches and resources under `scripts/patches/last-1655/`. Cargo excludes them from the packaged crate.
 
 `synten` invokes `lastdb` and `lastal` solely as separate external OS subprocesses over standard CLI arguments and stdout/stderr pipes. `synten` never links against LAST statically, dynamically, or via C/C++ FFI.
 

@@ -166,7 +166,8 @@ verify_listing_entries() {
   shift 2
   local missing=0
   for expected in "$@"; do
-    if ! printf '%s\n' "$listing" | grep -Fxq "$expected"; then
+    # With pipefail, an early grep -q match can otherwise SIGPIPE the writer.
+    if ! grep -Fxq -- "$expected" <<< "$listing"; then
       echo "package-release.sh: COMPLIANCE ERROR: missing '${expected}' in ${archive}" >&2
       missing=1
     fi
@@ -418,9 +419,12 @@ chmod 0755 \
 cp "${REPO_ROOT}/LICENSE-MIT" "${STANDALONE_STAGE}/LICENSE-MIT"
 cp "${REPO_ROOT}/LICENSE-APACHE" "${STANDALONE_STAGE}/LICENSE-APACHE"
 cp "${LAST_DIR}/COPYING.GPL-3.0" "${STANDALONE_STAGE}/COPYING.GPL-3.0"
+SOURCE_URL="https://github.com/obenno/synten/releases/download/v${VERSION}/last-1655-source.tar.gz"
 cp "${REPO_ROOT}/NOTICE" "${STANDALONE_STAGE}/NOTICE"
+printf '\nBundled LAST Corresponding Source: %s\n' "$SOURCE_URL" >> "${STANDALONE_STAGE}/NOTICE"
 cp "${REPO_ROOT}/LICENSES.md" "${STANDALONE_STAGE}/LICENSES.md"
-cp "${LAST_DIR}/LAST_BUILD_INFO.txt" "${STANDALONE_STAGE}/LAST_BUILD_INFO.txt"
+awk -v url="$SOURCE_URL" '!/^corresponding_source_url=/ { print } END { print "corresponding_source_url=" url }' \
+  "${LAST_DIR}/LAST_BUILD_INFO.txt" > "${STANDALONE_STAGE}/LAST_BUILD_INFO.txt"
 cp "$BUILD_LAST_SCRIPT" "${STANDALONE_STAGE}/build-last.sh"
 chmod 0755 "${STANDALONE_STAGE}/build-last.sh"
 cp "${REPO_ROOT}/README.md" "${STANDALONE_STAGE}/README.md"
@@ -451,8 +455,7 @@ chmod 0755 \
 cp "${REPO_ROOT}/LICENSE-MIT" "${NPM_PLATFORM_STAGE}/LICENSE-MIT"
 cp "${REPO_ROOT}/LICENSE-APACHE" "${NPM_PLATFORM_STAGE}/LICENSE-APACHE"
 cp "${LAST_DIR}/COPYING.GPL-3.0" "${NPM_PLATFORM_STAGE}/COPYING.GPL-3.0"
-cp "${REPO_ROOT}/NOTICE" "${NPM_PLATFORM_STAGE}/NOTICE"
-cp "${LAST_DIR}/LAST_BUILD_INFO.txt" "${NPM_PLATFORM_STAGE}/LAST_BUILD_INFO.txt"
+cp "${STANDALONE_STAGE}/NOTICE" "${STANDALONE_STAGE}/LAST_BUILD_INFO.txt" "$NPM_PLATFORM_STAGE/"
 cp "$BUILD_LAST_SCRIPT" "${NPM_PLATFORM_STAGE}/build-last.sh"
 chmod 0755 "${NPM_PLATFORM_STAGE}/build-last.sh"
 cp "$PLATFORM_README" "${NPM_PLATFORM_STAGE}/README.md"

@@ -47,14 +47,15 @@ function stageMockRepo(baseDir) {
   fs.copyFileSync(path.join(REPO_ROOT, "README.md"), path.join(repo, "README.md"));
   fs.writeFileSync(path.join(repo, "LICENSE-MIT"), "MIT License\n");
   fs.writeFileSync(path.join(repo, "LICENSE-APACHE"), "Apache License 2.0\n");
-  fs.writeFileSync(path.join(repo, "NOTICE"), "synten NOTICE\n");
+  fs.copyFileSync(path.join(REPO_ROOT, "NOTICE"), path.join(repo, "NOTICE"));
   fs.writeFileSync(path.join(repo, "LICENSES.md"), "LICENSES summary\n");
 
   const lastDir = path.join(baseDir, "last-dist");
   writeExec(path.join(lastDir, "bin", "lastdb"), "#!/bin/sh\nexit 0\n");
   writeExec(path.join(lastDir, "bin", "lastal"), "#!/bin/sh\nexit 0\n");
   fs.writeFileSync(path.join(lastDir, "COPYING.GPL-3.0"), "GNU GPL v3\n");
-  fs.writeFileSync(path.join(lastDir, "LAST_BUILD_INFO.txt"), "LAST 1655 7485309\n");
+  fs.writeFileSync(path.join(lastDir, "LAST_BUILD_INFO.txt"),
+    "last_version=1655\ncorresponding_source_url=https://github.com/obenno/synten/releases\n");
 
   // Fake synten binary (direct Node shebang so it works under PATH="" like the native Rust binary)
   const syntenBin = path.join(baseDir, "bin", "synten");
@@ -131,6 +132,12 @@ function listTarEntries(archivePath) {
     .filter(Boolean);
 }
 
+function readTarEntry(archive, name) {
+  const res = spawnSync("tar", ["-xOzf", archive, name], { encoding: "utf8" });
+  assert.equal(res.status, 0, res.stderr);
+  return res.stdout;
+}
+
 // Tiny offline LAST substitute: real patch, make and tar; no upstream source or compiler.
 function stageLastSource(t) {
   const dir = makeTempDir(t);
@@ -156,42 +163,83 @@ function stageLastSource(t) {
     const res = spawnSync("tar", ["-czf", archive, "last-1655"], { cwd: dir, encoding: "utf8" });
     assert.equal(res.status, 0, res.stderr);
   };
+  const env = {
+    PATH: process.env.PATH, HOME: dir, TMPDIR: dir, CXX: "true",
+    GIT_CONFIG_NOSYSTEM: "1", GIT_ALLOW_PROTOCOL: "file",
+  };
   const run = (...args) => spawnSync("bash", ["build-last.sh", ...args], {
-    cwd: dir, encoding: "utf8",
-    env: { ...process.env, PATH: `${dir}:${process.env.PATH}`, CXX: "true", GIT_ALLOW_PROTOCOL: "file" },
+    cwd: dir, encoding: "utf8", env,
   });
-  return { dir, source, patches, archive, pack, run };
+  return { dir, source, patches, archive, pack, run, env };
 }
 
-test("build-last.sh isolates a dirty git source and stages only patched files and resources", (t) => {
-  const { dir, source, patches, run } = stageLastSource(t);
+test("build-last.sh archives the pinned Git tree with applied patches and raw assets, isolating local edits", (t) => {
+  const { dir, source, patches, run, env } = stageLastSource(t);
   const dirty = path.join(dir, "dirty checkout");
-  fs.cpSync(source, dirty, { recursive: true });
-  fs.mkdirSync(path.join(dirty, ".git"));
+  fs.renameSync(source, dirty);
+  const date = "2026-01-01T00:00:00Z";
+  const git = (...args) => {
+    const res = spawnSync("git", ["-c", "user.name=Fixture", "-c", "user.email=test@example.invalid", ...args], {
+      cwd: dirty, encoding: "utf8", env: { ...env, GIT_AUTHOR_DATE: date, GIT_COMMITTER_DATE: date },
+    });
+    assert.equal(res.status, 0, res.stderr);
+    return res.stdout.trim();
+  };
+  git("init", "-q");
+  git("add", "COPYING.txt", "src");
+  const pin = git("commit-tree", git("write-tree"), "-m", "Pristine fixture");
+  git("update-ref", "HEAD", pin);
+  assert.match(run("--source-dir", dirty, "--verify-only").stderr, /LAST commit mismatch/);
+  // Substitute only the pin in the disposable script. Use real Git throughout.
+  const script = path.join(dir, "build-last.sh");
+  fs.writeFileSync(script, fs.readFileSync(script, "utf8").replace(
+    /^readonly LAST_COMMIT="[a-f0-9]{40}"$/m, `readonly LAST_COMMIT="${pin}"`,
+  ));
+
+  const assets = fs.readdirSync(patches);
   fs.writeFileSync(path.join(dirty, "COPYING.txt"), "local edit");
+  git("add", "COPYING.txt");
+  const localIndex = git("write-tree");
+  fs.writeFileSync(path.join(dirty, "src/lastdb.cc"), "unstaged edit");
   fs.writeFileSync(path.join(dirty, "notes.txt"), "private");
   fs.writeFileSync(path.join(patches, "notes.txt"), "unreleased");
-  // Mock the pinned object store with the pristine fixture, rejecting fetches.
-  writeExec(path.join(dir, "git"), `#!/usr/bin/env bash
-case "$*" in
-  *" rev-parse HEAD") echo 74853097e479949c45736906b87b1ec9b1bd14a2 ;;
-  clone*--local*--no-checkout*) cp -R last-1655 "\${!#}" ;;
-  *" config "*|*" checkout "*--detach*|*" show "*|*" diff "*) ;;
-  *" add "*) printf '%s\\n' "$@" > staged ;;
-  *" archive "*) tar -C "$2" -cf - . ;;
-  *) exit 2 ;;
-esac
-`);
   const res = run("--source-dir", dirty, "--out-dir", "out");
   assert.equal(res.status, 0, res.stderr);
   assert.equal(fs.readFileSync(path.join(dir, "out/COPYING.GPL-3.0"), "utf8"), "pinned\n");
+  assert.equal(git("rev-parse", "HEAD"), pin);
+  assert.equal(git("write-tree"), localIndex);
   assert.equal(fs.readFileSync(path.join(dirty, "COPYING.txt"), "utf8"), "local edit");
+  assert.equal(fs.readFileSync(path.join(dirty, "src/lastdb.cc"), "utf8"), "unstaged edit");
   assert.equal(fs.readFileSync(path.join(dirty, "notes.txt"), "utf8"), "private");
-  const files = listTarEntries(path.join(dir, "out/last-1655-source.tar.gz"));
-  assert.ok(!files.some((name) => name.endsWith("notes.txt")));
-  const staged = fs.readFileSync(path.join(dir, "staged"), "utf8").trim().split("\n");
-  assert.deepEqual(staged.slice(staged.indexOf("--") + 1).sort(),
-    files.filter((name) => name.endsWith(".cc") || /^synten-patches\/.+/.test(name)).sort());
+  assert.ok(!fs.existsSync(path.join(dirty, "synten-patches")));
+
+  const archive = path.join(dir, "out/last-1655-source.tar.gz");
+  assert.ok(!listTarEntries(archive).some((name) => name.endsWith("notes.txt")));
+  assert.equal(readTarEntry(archive, "last-1655/COPYING.txt"), "pinned\n");
+  for (const file of ["fileMap.cc", "lastdb.cc", "lastal.cc"]) {
+    assert.equal(readTarEntry(archive, `last-1655/src/${file}`), "patched\n");
+  }
+  for (const file of assets) {
+    assert.equal(
+      readTarEntry(archive, `last-1655/synten-patches/${file}`),
+      fs.readFileSync(path.join(patches, file), "utf8"),
+    );
+  }
+  const repeat = run("--source-dir", dirty, "--source-tarball-out", "again.tar.gz");
+  assert.equal(repeat.status, 0, repeat.stderr);
+  assert.deepEqual(fs.readFileSync(path.join(dir, "again.tar.gz")), fs.readFileSync(archive));
+});
+
+test("build-last.sh --verify-only isolates a non-Git source directory reached via absolute symlink", (t) => {
+  const { dir, source, run } = stageLastSource(t);
+  const link = path.join(dir, "source link");
+  fs.symlinkSync(path.resolve(source), link, "dir");
+  const res = run("--source-dir", link, "--verify-only");
+  assert.equal(res.status, 0, res.stderr);
+  for (const file of ["fileMap.cc", "lastdb.cc", "lastal.cc"]) {
+    assert.equal(fs.readFileSync(path.join(source, "src", file), "utf8"), "original\n");
+  }
+  assert.ok(!fs.existsSync(path.join(source, "synten-patches")));
 });
 
 test("build-last.sh builds legacy tarballs without re-exporting pristine source", (t) => {
@@ -205,6 +253,25 @@ test("build-last.sh builds legacy tarballs without re-exporting pristine source"
   assert.notEqual(refused.status, 0);
   assert.match(refused.stderr, /refusing to re-export unpatched/);
   assert.ok(!fs.existsSync(path.join(dir, "bad.tar.gz")));
+});
+
+test("build-last.sh refuses stale source and checksum collisions before installing legacy builds", (t) => {
+  const { dir, archive, pack, run } = stageLastSource(t);
+  pack();
+  for (const name of ["last-1655-source.tar.gz", "last-1655-source.tar.gz.sha256"]) {
+    const out = path.join(dir, `out-${name}`);
+    fs.mkdirSync(path.join(out, "bin"), { recursive: true });
+    fs.writeFileSync(path.join(out, name), "stale");
+    fs.writeFileSync(path.join(out, "bin/lastdb"), "keep me");
+    const res = run("--source-tarball", archive, "--out-dir", out);
+    assert.notEqual(res.status, 0);
+    assert.match(res.stderr, /existing source asset/);
+    assert.ok(res.stderr.includes(path.join(out, name)));
+    assert.deepEqual(fs.readdirSync(out).sort(), ["bin", name]);
+    assert.deepEqual(fs.readdirSync(path.join(out, "bin")), ["lastdb"]);
+    assert.equal(fs.readFileSync(path.join(out, "bin/lastdb"), "utf8"), "keep me");
+    assert.equal(fs.readFileSync(path.join(out, name), "utf8"), "stale");
+  }
 });
 
 test("build-last.sh verifies both raw and applied patches in bundled offline source", (t) => {
@@ -226,6 +293,8 @@ test("build-last.sh verifies both raw and applied patches in bundled offline sou
   fs.writeFileSync(path.join(source, "src/lastal.cc"), "patched\n");
   for (const name of fs.readdirSync(patches)) {
     fs.unlinkSync(path.join(bundled, name));
+    reject(/missing or empty patch asset/);
+    fs.writeFileSync(path.join(bundled, name), "");
     reject(/missing or empty patch asset/);
     fs.copyFileSync(path.join(patches, name), path.join(bundled, name));
   }
@@ -364,6 +433,8 @@ test("package-release.sh assembles compliant archives, packs npm tarballs, and p
     path.join(repo, "npm", "synten", "package.json"),
     "utf8",
   );
+  const noticeBefore = fs.readFileSync(path.join(repo, "NOTICE"), "utf8");
+  const infoBefore = fs.readFileSync(path.join(lastDir, "LAST_BUILD_INFO.txt"), "utf8");
 
   const res = spawnSync(
     path.join(repo, "scripts", "package-release.sh"),
@@ -408,6 +479,18 @@ test("package-release.sh assembles compliant archives, packs npm tarballs, and p
     "npm platform tarball must include package/README.md",
   );
 
+  const sourceUrl = "https://github.com/obenno/synten/releases/download/v0.1.0/last-1655-source.tar.gz";
+  const notice = readTarEntry(standaloneArchive, `synten-0.1.0-${target}/NOTICE`);
+  const info = readTarEntry(standaloneArchive, `synten-0.1.0-${target}/LAST_BUILD_INFO.txt`);
+  assert.ok(notice.includes(noticeBefore));
+  assert.ok(notice.includes(sourceUrl));
+  assert.equal(info, infoBefore.replace(/^corresponding_source_url=.*$/m, `corresponding_source_url=${sourceUrl}`));
+  assert.equal(readTarEntry(platformArchive, "package/NOTICE"), notice);
+  assert.equal(readTarEntry(platformArchive, "package/LAST_BUILD_INFO.txt"), info);
+  assert.equal(readTarEntry(path.join(outDir, "synten-0.1.0.tgz"), "package/NOTICE"), noticeBefore);
+  assert.equal(fs.readFileSync(path.join(repo, "NOTICE"), "utf8"), noticeBefore);
+  assert.equal(fs.readFileSync(path.join(lastDir, "LAST_BUILD_INFO.txt"), "utf8"), infoBefore);
+
   const expectedHash = crypto
     .createHash("sha256")
     .update(fs.readFileSync(standaloneArchive))
@@ -447,6 +530,8 @@ test("package-release.sh assembles compliant Windows .zip archive and win32-x64 
 
   const winSyntenBin = path.join(dir, "bin", "synten.exe");
   writeExec(winSyntenBin, "MZ fake synten\n");
+  const version = "0.2.0-rc.1";
+  const root = `synten-${version}-x86_64-pc-windows-msvc`;
 
   const res = spawnSync(
     path.join(repo, "scripts", "package-release.sh"),
@@ -460,15 +545,15 @@ test("package-release.sh assembles compliant Windows .zip archive and win32-x64 
       "--out-dir",
       outDir,
       "--version",
-      "0.1.0",
+      version,
     ],
     { encoding: "utf8" },
   );
   assert.equal(res.status, 0, `stdout:\n${res.stdout}\nstderr:\n${res.stderr}`);
 
-  const zipArchive = path.join(outDir, "synten-0.1.0-x86_64-pc-windows-msvc.zip");
+  const zipArchive = path.join(outDir, `${root}.zip`);
   const zipShaPath = `${zipArchive}.sha256`;
-  const platTgz = path.join(outDir, "synten-win32-x64-0.1.0.tgz");
+  const platTgz = path.join(outDir, `synten-win32-x64-${version}.tgz`);
   assert.ok(fs.existsSync(zipArchive));
   assert.ok(fs.existsSync(zipShaPath));
   assert.ok(fs.existsSync(platTgz));
@@ -479,7 +564,7 @@ test("package-release.sh assembles compliant Windows .zip archive and win32-x64 
     .digest("hex");
   assert.equal(
     fs.readFileSync(zipShaPath, "utf8").trim(),
-    `${expectedHash}  synten-0.1.0-x86_64-pc-windows-msvc.zip`,
+    `${expectedHash}  ${root}.zip`,
   );
 
   // Independently verify .zip contents use forward slashes and include all required Windows entries
@@ -488,7 +573,10 @@ test("package-release.sh assembles compliant Windows .zip archive and win32-x64 
     : "python";
   const zipListRes = spawnSync(
     pyBin,
-    ["-c", "import sys, zipfile; print('\\n'.join(zipfile.ZipFile(sys.argv[1]).namelist()))", zipArchive],
+    ["-c", `import sys, zipfile
+with zipfile.ZipFile(sys.argv[1]) as z:
+    print('\\n'.join(z.namelist()))
+    z.extractall(sys.argv[2])`, zipArchive, dir],
     { encoding: "utf8" },
   );
   assert.equal(zipListRes.status, 0, zipListRes.stderr);
@@ -497,16 +585,20 @@ test("package-release.sh assembles compliant Windows .zip archive and win32-x64 
     .map((line) => line.trim())
     .filter(Boolean);
   for (const required of [
-    "synten-0.1.0-x86_64-pc-windows-msvc/bin/synten.exe",
-    "synten-0.1.0-x86_64-pc-windows-msvc/bin/lastdb.exe",
-    "synten-0.1.0-x86_64-pc-windows-msvc/bin/lastal.exe",
-    "synten-0.1.0-x86_64-pc-windows-msvc/COPYING.GPL-3.0",
-    "synten-0.1.0-x86_64-pc-windows-msvc/LAST_BUILD_INFO.txt",
-    "synten-0.1.0-x86_64-pc-windows-msvc/build-last.sh",
-    "synten-0.1.0-x86_64-pc-windows-msvc/README.md",
+    `${root}/bin/synten.exe`, `${root}/bin/lastdb.exe`, `${root}/bin/lastal.exe`,
+    `${root}/COPYING.GPL-3.0`, `${root}/NOTICE`, `${root}/LAST_BUILD_INFO.txt`,
+    `${root}/build-last.sh`, `${root}/README.md`,
   ]) {
     assert.ok(zipEntries.includes(required), `Windows .zip must include ${required}`);
   }
+
+  const sourceUrl = `https://github.com/obenno/synten/releases/download/v${version}/last-1655-source.tar.gz`;
+  const notice = fs.readFileSync(path.join(dir, root, "NOTICE"), "utf8");
+  const info = fs.readFileSync(path.join(dir, root, "LAST_BUILD_INFO.txt"), "utf8");
+  assert.ok(notice.includes(sourceUrl));
+  assert.deepEqual(info.match(/^corresponding_source_url=.*$/gm), [`corresponding_source_url=${sourceUrl}`]);
+  assert.equal(readTarEntry(platTgz, "package/NOTICE"), notice);
+  assert.equal(readTarEntry(platTgz, "package/LAST_BUILD_INFO.txt"), info);
 
   const platformEntries = listTarEntries(platTgz);
   for (const required of [

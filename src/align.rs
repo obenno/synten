@@ -605,7 +605,7 @@ fn find_binary_in_path(
             if entry.as_os_str().is_empty() {
                 continue;
             }
-            let candidate = entry.join(&filename);
+            let candidate = normalize_executable_dir(entry).join(&filename);
             if is_executable_candidate(&candidate) {
                 return Ok(candidate);
             }
@@ -1572,6 +1572,24 @@ mod tests {
             strip_windows_verbatim_str(&format!(r"\\?\C:\{}", "a".repeat(245))),
             None
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn path_lookup_strips_only_short_verbatim_directories() {
+        let temp = tempfile::tempdir().unwrap();
+        let short = fs::canonicalize(temp.path()).unwrap();
+        assert!(short.to_string_lossy().starts_with(r"\\?\"));
+        let long = short.join("a".repeat(125)).join("b".repeat(125));
+        fs::create_dir_all(&long).unwrap();
+        fs::write(short.join("lastdb.exe"), b"stub").unwrap();
+        fs::write(long.join("lastal.exe"), b"stub").unwrap();
+
+        let path = env::join_paths([&short, &long]).unwrap();
+        let (db, al) = resolve_last_binary_paths(None, None, None, Some(&path)).unwrap();
+        assert!(!db.to_string_lossy().starts_with(r"\\?\"));
+        assert_eq!(fs::canonicalize(db).unwrap(), short.join("lastdb.exe"));
+        assert_eq!(al, long.join("lastal.exe"));
     }
 
     #[test]

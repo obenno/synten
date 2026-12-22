@@ -50,6 +50,24 @@ const TARGET_BINARY_SPECS = Object.freeze({
 
 const ALLOWED_WINDOWS_SYSTEM_DLLS = new Set([
   "advapi32.dll",
+  // Exact API-set contracts from MinGW-w64's libwindowsapp.a and libucrt.a.
+  "api-ms-win-core-path-l1-1-0.dll",
+  "api-ms-win-core-synch-l1-2-0.dll",
+  "api-ms-win-crt-conio-l1-1-0.dll",
+  "api-ms-win-crt-convert-l1-1-0.dll",
+  "api-ms-win-crt-environment-l1-1-0.dll",
+  "api-ms-win-crt-filesystem-l1-1-0.dll",
+  "api-ms-win-crt-heap-l1-1-0.dll",
+  "api-ms-win-crt-locale-l1-1-0.dll",
+  "api-ms-win-crt-math-l1-1-0.dll",
+  "api-ms-win-crt-multibyte-l1-1-0.dll",
+  "api-ms-win-crt-private-l1-1-0.dll",
+  "api-ms-win-crt-process-l1-1-0.dll",
+  "api-ms-win-crt-runtime-l1-1-0.dll",
+  "api-ms-win-crt-stdio-l1-1-0.dll",
+  "api-ms-win-crt-string-l1-1-0.dll",
+  "api-ms-win-crt-time-l1-1-0.dll",
+  "api-ms-win-crt-utility-l1-1-0.dll",
   "bcrypt.dll",
   "bcryptprimitives.dll",
   "crypt32.dll",
@@ -70,8 +88,6 @@ const ALLOWED_WINDOWS_SYSTEM_DLLS = new Set([
   "winmm.dll",
   "ws2_32.dll",
 ]);
-
-const ALLOWED_WINDOWS_APISET_RE = /^api-ms-win-(?:crt|core)-[a-z0-9-]+\.dll$/i;
 
 const FORBIDDEN_CRATE_PATTERNS = [
   /(^|\/)COPYING\.GPL/i,
@@ -417,12 +433,14 @@ export function checkNpmMonotonicity({
 }
 
 /**
- * Query live published versions for an npm package (returns [] if unpublished/404).
+ * A bare npm view implicitly selects latest, which prerelease-only packages lack.
+ * Query an exact version, or all stable versions for the monotonicity check.
  */
-export function fetchPublishedNpmVersions(packageName) {
+export function fetchPublishedNpmVersions(packageName, selector = ">=0.0.0") {
+  const spec = `${packageName}@${selector}`;
   const res = spawnSync(
     "npm",
-    ["view", packageName, "versions", "--json", "--prefer-online"],
+    ["view", spec, "version", "--json", "--prefer-online"],
     { encoding: "utf8" },
   );
   if (res.status !== 0) {
@@ -431,15 +449,15 @@ export function fetchPublishedNpmVersions(packageName) {
       return [];
     }
     throw new Error(
-      `Failed to query npm versions for "${packageName}" (exit ${res.status}): ${combined.trim()}`,
+      `Failed to query npm versions for "${spec}" (exit ${res.status}): ${combined.trim()}`,
     );
   }
   const raw = res.stdout.trim();
   if (!raw) return [];
   const parsed = JSON.parse(raw);
-  if (Array.isArray(parsed)) return parsed;
+  if (Array.isArray(parsed) && parsed.every((v) => typeof v === "string")) return parsed;
   if (typeof parsed === "string") return [parsed];
-  throw new Error(`Unexpected npm view versions JSON for "${packageName}": ${raw}`);
+  throw new Error(`Unexpected npm view version JSON for "${spec}": ${raw}`);
 }
 
 /**
@@ -592,10 +610,7 @@ export function verifyWindowsPeImports(objdumpOutput, label = "binary") {
     );
   }
 
-  const forbidden = dlls.filter((dll) => {
-    const lower = dll.toLowerCase();
-    return !ALLOWED_WINDOWS_SYSTEM_DLLS.has(lower) && !ALLOWED_WINDOWS_APISET_RE.test(lower);
-  });
+  const forbidden = dlls.filter((dll) => !ALLOWED_WINDOWS_SYSTEM_DLLS.has(dll.toLowerCase()));
 
   if (forbidden.length > 0) {
     throw new Error(
@@ -706,7 +721,7 @@ function sleepMs(ms) {
 
 function waitForNpmPackageVersion(packageName, version, { maxAttempts = 24, intervalMs = 5000 } = {}) {
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-    const versions = fetchPublishedNpmVersions(packageName);
+    const versions = fetchPublishedNpmVersions(packageName, version);
     if (versions.includes(version)) {
       console.log(`Confirmed ${packageName}@${version} is visible on npm (attempt ${attempt}/${maxAttempts})`);
       return;
@@ -726,7 +741,7 @@ function waitForNpmPackageVersion(packageName, version, { maxAttempts = 24, inte
 function verifyNpmDistTags(packageName, expectedTag, expectedVersion, channel) {
   const res = spawnSync(
     "npm",
-    ["view", packageName, "dist-tags", "--json", "--prefer-online"],
+    ["view", `${packageName}@${expectedVersion}`, "dist-tags", "--json", "--prefer-online"],
     { encoding: "utf8" },
   );
   if (res.status !== 0) {
@@ -795,7 +810,9 @@ function runPrepare(repoRoot) {
 
   if (meta.shouldPublishNpm) {
     for (const pkg of ALL_NPM_PACKAGES) {
-      const published = fetchPublishedNpmVersions(pkg);
+      const published = meta.isPrerelease
+        ? fetchPublishedNpmVersions(pkg, meta.version)
+        : fetchPublishedNpmVersions(pkg);
       checkNpmMonotonicity({
         packageName: pkg,
         version: meta.version,
@@ -996,7 +1013,7 @@ function runPublishNpm(args) {
   }
 
   const publishOne = (pkgName, tarballName) => {
-    const existing = fetchPublishedNpmVersions(pkgName);
+    const existing = fetchPublishedNpmVersions(pkgName, version);
     if (existing.includes(version)) {
       console.log(`Skipping ${pkgName}@${version} (already published on npm; retry-safe)`);
       return;

@@ -8,6 +8,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 import {
+  ALL_NPM_PACKAGES,
   PLATFORM_SLUGS,
   checkNpmMonotonicity,
   compareSemver,
@@ -575,6 +576,107 @@ test("checkNpmMonotonicity allows new/newer versions and blocks duplicates or st
   );
 });
 
+// Run the actual release CLI with only fixture executables on PATH. A regression
+// in visibility polling must fail quickly, without ever reaching a real registry.
+function stageNpmRelease(t, version, npmStub) {
+  const dir = makeTempDir(t);
+  stageManifestRepo(dir);
+  bumpRepoVersion(dir, version);
+  const bin = path.join(dir, "scripts", "release");
+  const cli = path.join(bin, "release-lib.mjs");
+  fs.mkdirSync(bin, { recursive: true });
+  fs.copyFileSync(path.join(REPO_ROOT, "scripts/release/release-lib.mjs"), cli);
+  fs.writeFileSync(path.join(bin, "npm"), `#!/bin/bash\nset -eu\n${npmStub}`, { mode: 0o755 });
+  const run = (args, env = {}) => spawnSync(process.execPath, [cli, ...args], {
+    cwd: dir, encoding: "utf8", timeout: 4000,
+    env: {
+      PATH: bin, VERSION: version, GITHUB_EVENT_NAME: "push",
+      GITHUB_REF: `refs/tags/v${version}`, GITHUB_SHA: "fixture", ...env,
+    },
+  });
+  return { dir, bin, run };
+}
+
+test("prerelease-only npm packages: prepare detects Windows duplicates, first publish is visible and retry skips all", (t) => {
+  const version = "0.2.0-rc.1";
+  const { dir, bin, run } = stageNpmRelease(t, version, `
+if [[ $1 == publish ]]; then
+  name=\${2#./}
+  name=\${name%-$VERSION.tgz}
+  [[ $5 == --tag && $6 == next && ! -f $name.published ]]
+  echo "$name" >> publishes
+  : > "$name.published"
+  exit 0
+fi
+[[ $1 == view && $4 == --json && $5 == --prefer-online ]]
+[[ $2 == *@* ]] || exit 0  # no latest: bare npm view succeeds with empty stdout
+name=\${2%@*}
+if [[ $2 != "$name@$VERSION" || ! -f $name.published ]]; then
+  echo E404 >&2
+  exit 1
+fi
+case "$3" in
+  version) printf '"%s"\\n' "$VERSION" ;;
+  dist-tags) echo "$TAGS" ;;
+  *) exit 2 ;;
+esac
+`);
+  const sha256sum = spawnSync("sh", ["-c", "command -v sha256sum"], { encoding: "utf8" });
+  assert.equal(sha256sum.status, 0, sha256sum.stderr);
+  fs.symlinkSync(sha256sum.stdout.trim(), path.join(bin, "sha256sum"));
+  const sums = ALL_NPM_PACKAGES.map((name) => {
+    const file = `${name}-${version}.tgz`;
+    fs.writeFileSync(path.join(dir, file), name);
+    return `${createHash("sha256").update(name).digest("hex")}  ${file}\n`;
+  }).join("");
+  fs.writeFileSync(path.join(dir, "SHA256SUMS.txt"), sums);
+
+  const ready = run(["prepare"]);
+  assert.equal(ready.status, 0, ready.stderr);
+  const windows = path.join(dir, "synten-win32-x64.published");
+  fs.writeFileSync(windows, "");
+  const duplicate = run(["prepare"]);
+  assert.equal(duplicate.status, 1);
+  assert.match(duplicate.stderr, /synten-win32-x64@0\.2\.0-rc\.1" is already published/);
+  fs.unlinkSync(windows);
+
+  const publish = (tags = { next: version }) => run([
+    "publish-npm", "--dist-dir", dir, "--version", version, "--channel", "rc", "--npm-tag", "next",
+  ], { TAGS: JSON.stringify(tags) });
+  const first = publish();
+  assert.equal(first.status, 0, first.stderr);
+  assert.match(first.stdout, /Confirmed synten-win32-x64@0\.2\.0-rc\.1 is visible on npm \(attempt 1\/[\s\S]*Publishing synten@/);
+  const retry = publish();
+  assert.equal(retry.status, 0, retry.stderr);
+  assert.match(retry.stdout, /Skipping synten-win32-x64@0\.2\.0-rc\.1/);
+  const wrongTag = publish({ beta: version });
+  assert.equal(wrongTag.status, 1);
+  assert.match(wrongTag.stderr, /dist-tag "next"/);
+  const overwritten = publish({ next: version, latest: version });
+  assert.equal(overwritten.status, 1);
+  assert.match(overwritten.stderr, /overwrote "latest"/);
+  assert.deepEqual(fs.readFileSync(path.join(dir, "publishes"), "utf8").trim().split("\n"), ALL_NPM_PACKAGES);
+});
+
+test("stable prepare checks all stable versions even when the candidate is unpublished and propagates npm errors", (t) => {
+  const { bin, run } = stageNpmRelease(t, "0.2.0", `
+if [[ $ERROR ]]; then echo "$ERROR" >&2; exit 1; fi
+if [[ $2 == *@">=0.0.0" && $3 == version ]]; then
+  echo '["0.1.0","0.3.0"]'
+else
+  echo E404 >&2
+  exit 1
+fi
+`);
+  fs.writeFileSync(path.join(bin, "git"), '#!/bin/bash\n[[ $1 == fetch || $1 == merge-base ]]\n', { mode: 0o755 });
+  const downgrade = run(["prepare"], { ERROR: "" });
+  assert.equal(downgrade.status, 1);
+  assert.match(downgrade.stderr, /strictly newer than published stable "0\.3\.0"/);
+  const failure = run(["prepare"], { ERROR: "E503" });
+  assert.equal(failure.status, 1);
+  assert.match(failure.stderr, /Failed to query npm versions.*E503/);
+});
+
 // ---------------------------------------------------------------------------
 // 5. Binary header & Linux ELF portability validator tests
 // ---------------------------------------------------------------------------
@@ -692,22 +794,22 @@ test("verifyBinaryHeaderBuffer accepts PE32+ x86_64 executables and rejects muta
   );
 });
 
-test("verify-binaries checks imports after more than 1 MiB of objdump output and rejects failed dumps", (t) => {
+test("verify-binaries extracts Windows zip, checks >1 MiB objdump output and rejects failed dumps and malformed zip", (t) => {
   const dir = makeTempDir(t);
   const bin = path.join(dir, "bundle", "bin");
   fs.mkdirSync(bin, { recursive: true });
   for (const name of ["synten.exe", "lastdb.exe", "lastal.exe"]) {
     fs.writeFileSync(path.join(bin, name), makeValidPeHeader());
   }
-  const tar = spawnSync("tar", ["-czf", "bundle.tar.gz", "bundle"], { cwd: dir, encoding: "utf8" });
-  assert.equal(tar.status, 0, tar.stderr);
+  const zip = spawnSync("python3", ["-m", "zipfile", "-c", "bundle.zip", "bundle"], { cwd: dir, encoding: "utf8" });
+  assert.equal(zip.status, 0, zip.stderr);
   fs.writeFileSync(path.join(dir, "objdump"), `#!/usr/bin/env node
 process.stdout.write("x".repeat(1100000) + "\\r\\n\\tDLL Name: KERNEL32.dll\\r\\n");
 process.exitCode = Number(process.env.DUMP_STATUS);
 `, { mode: 0o755 });
   const run = (status) => spawnSync(process.execPath, [
     path.join(REPO_ROOT, "scripts/release/release-lib.mjs"), "verify-binaries",
-    "--target", "x86_64-pc-windows-msvc", "--archive", "bundle.tar.gz",
+    "--target", "x86_64-pc-windows-msvc", "--archive", "bundle.zip",
   ], { cwd: dir, encoding: "utf8", env: { ...process.env, PATH: `${dir}:${process.env.PATH}`, DUMP_STATUS: status } });
   const ok = run("0");
   assert.equal(ok.status, 0, ok.stderr);
@@ -715,6 +817,10 @@ process.exitCode = Number(process.env.DUMP_STATUS);
   const failed = run("1");
   assert.notEqual(failed.status, 0);
   assert.match(failed.stderr, /objdump -p failed/);
+  fs.writeFileSync(path.join(dir, "bundle.zip"), "PK\x03\x04truncated");
+  const malformed = run("0");
+  assert.notEqual(malformed.status, 0);
+  assert.match(malformed.stderr, /Failed to extract bundle\.zip:[\s\S]*BadZipFile/);
 });
 
 test("verifyWindowsPeImports allows built-in Windows OS/UCRT DLLs and rejects non-system DLLs", () => {
@@ -731,6 +837,14 @@ The Import Tables (interpreted .idata section contents)
   assert.equal(ok.dlls.length, 5);
 
   const mixed = (line) => `DLL Name: ntdll.dll\r\n\t${line}\r\nDLL Name: KERNEL32.dll\r\n`;
+  for (const contract of [
+    "conio", "convert", "environment", "filesystem", "heap", "locale", "math", "multibyte",
+    "private", "process", "runtime", "stdio", "string", "time", "utility",
+  ]) {
+    assert.ok(verifyWindowsPeImports(mixed(`DLL Name: API-MS-WIN-CRT-${contract}-L1-1-0.DLL`)).ok);
+  }
+  assert.ok(verifyWindowsPeImports(mixed("DLL Name: api-ms-win-core-synch-l1-2-0.dll")).ok);
+  assert.ok(verifyWindowsPeImports(mixed("DLL Name: API-MS-WIN-CORE-PATH-L1-1-0.DLL")).ok);
   assert.equal(verifyWindowsPeImports(mixed("DLL Name: bcryptprimitives.dll")).dlls.length, 3);
   assert.throws(() => verifyWindowsPeImports(mixed("DLL Name: third party.dll")), /third party\.dll/);
   for (const line of ["DLL Name:", "DLL Name:  ", "DLL Name missing.dll", "DLL Name:kernel32.dll", "DLL Name: ntdll.dll\rjunk"]) {
@@ -738,6 +852,10 @@ The Import Tables (interpreted .idata section contents)
   }
 
   for (const badDll of [
+    "api-ms-win-crt-unknown-l1-1-0.dll",
+    "api-ms-win-core-unknown-l1-1-0.dll",
+    "api-ms-win-crt-runtime-l1-1-1.dll",
+    "api-ms-win-core-path-l1-2-0.dll",
     "libstdc++-6.dll",
     "libgcc_s_seh-1.dll",
     "libwinpthread-1.dll",
