@@ -41,6 +41,16 @@ Under GPLv3 §6(d), when object code is offered for download from a
 designated network server, Corresponding Source must be offered on the same
 server (or equivalent access without charge) at no additional barrier.
 
+For live tags, the [release workflow](../.github/workflows/release.yml) runs
+`prepare` → `build` → `stage` (draft) → `publish-release` (GitHub) → `publish-npm`
+(platform packages, then launcher). `skip_npm` stops after GitHub publication.
+Dry runs publish nothing and skip the public release asset checks.
+
+Before publishing any npm package, `publish-npm` checks `SHA256SUMS.txt` against
+the digest from `stage`, then anonymously downloads the three source assets
+listed below from that exact tag. Each download must match its own staged
+SHA-256. Inaccessible assets, including those in private repositories, block npm.
+
 For every tagged release on `https://github.com/obenno/synten/releases`:
 
 1. Generate the deterministic Corresponding Source tarball and checksum via:
@@ -145,3 +155,9 @@ Before publishing any release containing `lastdb`/`lastal` binaries:
 - [ ] `cargo package --list` contains only pure-Rust `MIT OR Apache-2.0` files (zero LAST binaries)
 - [ ] Offline `PATH=""` smoke test passes on pure-Rust `cargo install` build
 - [ ] Live smoke test passes on standalone and npm bundles using bundled sibling `lastdb`/`lastal`
+
+If `publish-npm` fails after GitHub publication, use **Re-run failed jobs**
+in the original Actions run before the staged bundle expires (seven days from
+staging). Only `publish-npm` should rerun. It reuses the original bundle and
+digest, repeats the public source checks, and skips package versions already
+on npm. Never restage or replace a published release.

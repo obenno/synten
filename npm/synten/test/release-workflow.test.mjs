@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -185,15 +186,19 @@ test("release.yml enforces split retry-safe job DAG, environment isolation, OIDC
     "prepare",
     "build",
     "stage",
-    "publish-npm",
     "publish-release",
+    "publish-npm",
   ]);
 
   // Verify dependency DAG
   assert.match(jobs.build, /needs:\s*\[prepare\]/);
   assert.match(jobs.stage, /needs:\s*\[prepare,\s*build\]/);
-  assert.match(jobs["publish-npm"], /needs:\s*\[prepare,\s*stage\]/);
-  assert.match(jobs["publish-release"], /needs:\s*\[prepare,\s*stage,\s*publish-npm\]/);
+  assert.match(jobs["publish-release"], /needs:\s*\[prepare,\s*stage\]/);
+  assert.match(jobs["publish-release"], /^    if: needs\.prepare\.outputs\.should_publish == 'true'$/m);
+  assert.doesNotMatch(jobs["publish-release"], /needs\.publish-npm|npm view|always\(\)/);
+  assert.match(jobs["publish-npm"], /needs:\s*\[prepare,\s*stage,\s*publish-release\]/);
+  assert.match(jobs["publish-npm"], /^    if: needs\.prepare\.outputs\.should_publish_npm == 'true'$/m);
+  assert.doesNotMatch(jobs["publish-npm"], /always\(\)|continue-on-error|gh release/);
 
   // Protected environments ONLY on publish jobs (never on prepare/build/stage)
   for (const nonPub of ["prepare", "build", "stage"]) {
@@ -224,6 +229,8 @@ test("release.yml enforces split retry-safe job DAG, environment isolation, OIDC
   assert.match(jobs.stage, /actions\/attest-build-provenance@[0-9a-f]{40}/);
   assert.match(jobs.stage, /subject-checksums:\s*dist\/SHA256SUMS\.txt/);
   assert.match(jobs.stage, /--draft/);
+  assert.match(jobs.stage, /refusing to mutate published release/);
+  assert.match(jobs.stage, /name: synten-release-bundle-\$\{\{ github\.run_id \}\}[\s\S]*retention-days: 7/);
   assert.match(jobs.stage, /GH_REPO:\s*\$\{\{\s*github\.repository\s*\}\}/);
   assert.match(jobs.stage, /x86_64-pc-windows-msvc\.zip/);
   assert.match(jobs.stage, /win32-x64/);
@@ -231,6 +238,7 @@ test("release.yml enforces split retry-safe job DAG, environment isolation, OIDC
   // Publish npm OIDC (id-token: write, Node 24, no ambient NODE_AUTH_TOKEN)
   assert.match(jobs["publish-npm"], /id-token:\s*write/);
   assert.match(jobs["publish-npm"], /node-version:\s*"24"/);
+  assert.match(jobs["publish-npm"], /--expected-sums-sha256 "\$\{EXPECTED_SUMS_SHA256\}"/);
   assert.doesNotMatch(jobs["publish-npm"], /NODE_AUTH_TOKEN:/);
 
   // Publish release flips draft live with channel-aware --prerelease / --latest flags + GH_REPO
@@ -262,6 +270,77 @@ test("release.yml builds once offline from the primary export and checksums all 
   assert.equal(res.status, 0, res.stderr);
   const sums = fs.readFileSync(path.join(dir, "SHA256SUMS.txt"), "utf8").trim().split("\n");
   assert.deepEqual(sums.map((s) => s.split("  ")[1]).sort(), files.sort());
+});
+
+test("every npm attempt requires anonymous, matching source downloads for the exact GitHub tag", (t) => {
+  const npm = extractWorkflowJobs(fs.readFileSync(RELEASE_YML, "utf8"))["publish-npm"];
+  const steps = npm.split(/^      - name: /m);
+  const gate = steps.findIndex((step) => step.includes("curl --disable"));
+  assert.match(steps[gate - 1], /actions\/download-artifact@[\s\S]*needs\.stage\.outputs\.bundle_artifact/);
+  assert.match(steps[gate], /TAG: \$\{\{ needs\.prepare\.outputs\.tag \}\}/);
+  assert.match(steps[gate], /EXPECTED_SUMS_SHA256: \$\{\{ needs\.stage\.outputs\.sha256sums_digest \}\}/);
+  assert.doesNotMatch(steps[gate], /if:|secrets\.|token|authorization/i);
+  assert.match(steps[gate + 1], /NPM_BOOTSTRAP_TOKEN:[\s\S]*release-lib\.mjs publish-npm/);
+  const [{ body }] = extractRunBodies(steps[gate]);
+
+  const dir = makeTempDir(t);
+  const assets = ["last-1655-source.tar.gz", "last-1655-source.tar.gz.sha256", "build-last.sh"];
+  const sha = (value) => createHash("sha256").update(value).digest("hex");
+  const records = [...assets, "synten-test.tgz"].map((file) => `${sha(file)}  ${file}\n`);
+  const sums = records.join("");
+  const manifest = path.join(dir, "dist", "SHA256SUMS.txt");
+  const requests = path.join(dir, "requests");
+  fs.mkdirSync(path.dirname(manifest));
+  for (const file of assets) fs.writeFileSync(path.join(dir, file), file);
+  fs.writeFileSync(path.join(dir, "curl"), `#!/bin/bash
+set -eu
+[[ -z "\${GH_TOKEN:-}\${GITHUB_TOKEN:-}\${NPM_BOOTSTRAP_TOKEN:-}\${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}" ]]
+root="\${0%/*}"
+printf '%s\\n' "$*" >> "$root/requests"
+while [[ "$1" != --output ]]; do shift; done
+file="$root/\${3##*/}"
+[[ -f "$file" ]] || exit 22
+cp "$file" "$2"
+`, { mode: 0o755 });
+
+  function run(text = sums, digest = sha(text)) {
+    fs.writeFileSync(manifest, text);
+    const result = spawnSync("bash", ["-c", body], {
+      cwd: dir, encoding: "utf8",
+      env: {
+        PATH: `${dir}:${process.env.PATH}`, TMPDIR: dir,
+        GITHUB_REPOSITORY: "owner/project", TAG: "v0.2.0-rc.1", EXPECTED_SUMS_SHA256: digest,
+        GH_TOKEN: "fake", GITHUB_TOKEN: "fake", NPM_BOOTSTRAP_TOKEN: "fake", ACTIONS_ID_TOKEN_REQUEST_TOKEN: "fake",
+      },
+    });
+    assert.equal(fs.readFileSync(manifest, "utf8"), text);
+    return result;
+  }
+
+  assert.notEqual(run(sums, "").status, 0);
+  assert.notEqual(run(sums, sha("wrong manifest")).status, 0);
+  assert.notEqual(run(records.slice(1).join("")).status, 0);
+  assert.notEqual(run(sums + records[0]).status, 0);
+  assert.equal(fs.existsSync(requests), false);
+
+  const ok = run();
+  assert.equal(ok.status, 0, ok.stderr);
+  const calls = fs.readFileSync(requests, "utf8").trim().split("\n");
+  assert.deepEqual(calls.map((call) => call.split(" ").at(-1)),
+    assets.map((file) => `https://github.com/owner/project/releases/download/v0.2.0-rc.1/${file}`));
+  for (const call of calls) {
+    assert.match(call, /^--disable --fail --location --silent --show-error --proto =https --proto-redir =https /);
+    assert.match(call, /--max-time [1-9]\d* --retry [1-9]\d* --retry-all-errors --retry-max-time [1-9]\d* --output /);
+  }
+
+  // Retry with the same staged digest after a public asset changes or becomes inaccessible.
+  for (const file of assets) {
+    fs.writeFileSync(path.join(dir, file), "changed");
+    assert.notEqual(run().status, 0, file);
+    fs.writeFileSync(path.join(dir, file), file);
+  }
+  fs.rmSync(path.join(dir, assets[0]));
+  assert.equal(run().status, 22);
 });
 
 test("ci.yml includes workflow_dispatch, Windows (stable), and Dependabot updates github-actions on dev", () => {
@@ -345,6 +424,14 @@ test("parseReleaseRef supports dry-run workflow_dispatch and rejects adversarial
   assert.equal(dry.shouldPublish, false);
   assert.equal(dry.shouldPublishNpm, false);
   assert.equal(dry.enforceSsot, true);
+
+  const tag = { ref: "refs/tags/v0.2.0", eventName: "workflow_dispatch" };
+  const rehearsal = parseReleaseRef({ ...tag, inputDryRun: true });
+  assert.equal(rehearsal.shouldPublish, false);
+  assert.equal(rehearsal.shouldPublishNpm, false);
+  const githubOnly = parseReleaseRef({ ...tag, inputDryRun: false, inputSkipNpm: true });
+  assert.equal(githubOnly.shouldPublish, true);
+  assert.equal(githubOnly.shouldPublishNpm, false);
 
   // Case-sensitive tag rejection (GitHub Actions == is case-insensitive!)
   assert.throws(

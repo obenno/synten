@@ -424,9 +424,45 @@ jobs:
             gh release create "${TAG}" dist/* "${extra_flags[@]}"
           fi
 
+  publish-release:
+    name: Publish GitHub Release (${{ needs.prepare.outputs.tag }})
+    needs: [prepare, stage]
+    if: needs.prepare.outputs.should_publish == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment:
+      name: release
+      url: https://github.com/${{ github.repository }}/releases/tag/${{ needs.prepare.outputs.tag }}
+    permissions:
+      contents: write
+    steps:
+      - name: Publish staged draft GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          CHANNEL: ${{ needs.prepare.outputs.channel }}
+          IS_PRERELEASE: ${{ needs.prepare.outputs.is_prerelease }}
+          MAKE_LATEST: ${{ needs.prepare.outputs.make_latest }}
+        run: |
+          set -euo pipefail
+          if [[ "${IS_PRERELEASE}" == "true" ]]; then
+            gh release edit "${TAG}" --draft=false --prerelease --latest=false
+          else
+            gh release edit "${TAG}" --draft=false --prerelease=false --latest
+          fi
+
+          {
+            echo "## synten ${TAG} published on GitHub"
+            echo ""
+            echo "- **Channel:** \`${CHANNEL}\` (prerelease=\`${IS_PRERELEASE}\`, latest=\`${MAKE_LATEST}\`)"
+            echo "- **Verify:** \`gh release verify ${TAG}\`"
+          } >> "${GITHUB_STEP_SUMMARY}"
+
   publish-npm:
     name: Publish npm packages (${{ needs.prepare.outputs.npm_tag }})
-    needs: [prepare, stage]
+    needs: [prepare, stage, publish-release]
     if: needs.prepare.outputs.should_publish_npm == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
@@ -455,6 +491,39 @@ jobs:
           name: ${{ needs.stage.outputs.bundle_artifact }}
           path: dist
 
+      - name: Verify public LAST source assets before every npm publish attempt
+        shell: bash
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+          EXPECTED_SUMS_SHA256: ${{ needs.stage.outputs.sha256sums_digest }}
+        run: |
+          set -euo pipefail
+          digest="$(sha256sum dist/SHA256SUMS.txt | awk '{print $1}')"
+          if [[ -z "${EXPECTED_SUMS_SHA256}" || "${digest}" != "${EXPECTED_SUMS_SHA256}" ]]; then
+            echo "ERROR: Missing or incorrect staged SHA256SUMS.txt digest" >&2
+            exit 1
+          fi
+
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "${tmp}"' EXIT
+          assets=(last-1655-source.tar.gz last-1655-source.tar.gz.sha256 build-last.sh)
+          for asset in "${assets[@]}"; do
+            if ! awk -v file="${asset}" '$2 == file { print; n++ } END { exit n != 1 }' \
+                dist/SHA256SUMS.txt >> "${tmp}/SHA256SUMS.txt"; then
+              echo "ERROR: Expected one staged checksum for ${asset}" >&2
+              exit 1
+            fi
+          done
+
+          base="https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}"
+          for asset in "${assets[@]}"; do
+            env -i PATH="${PATH}" curl --disable --fail --location --silent --show-error \
+              --proto '=https' --proto-redir '=https' --connect-timeout 10 --max-time 60 \
+              --retry 4 --retry-all-errors --retry-max-time 120 \
+              --output "${tmp}/${asset}" "${base}/${asset}"
+          done
+          (cd "${tmp}" && sha256sum -c --strict SHA256SUMS.txt)
+
       - name: Publish platform packages then root launcher via OIDC
         shell: bash
         env:
@@ -476,50 +545,9 @@ jobs:
             --private-repo "${PRIVATE_REPO}" \
             --expected-sums-sha256 "${EXPECTED_SUMS_SHA256}"
 
-  publish-release:
-    name: Publish GitHub Release (${{ needs.prepare.outputs.tag }})
-    needs: [prepare, stage, publish-npm]
-    if: >-
-      always()
-      && needs.prepare.outputs.should_publish == 'true'
-      && needs.stage.result == 'success'
-      && (needs.publish-npm.result == 'success' || needs.publish-npm.result == 'skipped')
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    environment:
-      name: release
-      url: https://github.com/${{ github.repository }}/releases/tag/${{ needs.prepare.outputs.tag }}
-    permissions:
-      contents: write
-    steps:
-      - name: Publish staged draft GitHub Release
-        shell: bash
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GH_REPO: ${{ github.repository }}
-          TAG: ${{ needs.prepare.outputs.tag }}
-          CHANNEL: ${{ needs.prepare.outputs.channel }}
-          IS_PRERELEASE: ${{ needs.prepare.outputs.is_prerelease }}
-          MAKE_LATEST: ${{ needs.prepare.outputs.make_latest }}
-          NPM_TAG: ${{ needs.prepare.outputs.npm_tag }}
-          NPM_RESULT: ${{ needs.publish-npm.result }}
-        run: |
-          set -euo pipefail
-          if [[ "${IS_PRERELEASE}" == "true" ]]; then
-            gh release edit "${TAG}" --draft=false --prerelease --latest=false
-          else
-            gh release edit "${TAG}" --draft=false --prerelease=false --latest
-          fi
-
           {
-            echo "## synten ${TAG} published"
+            echo "## synten@${RELEASE_VERSION} verified on npm"
             echo ""
-            echo "- **Channel:** \`${CHANNEL}\` (prerelease=\`${IS_PRERELEASE}\`, latest=\`${MAKE_LATEST}\`)"
-            echo "- **npm publish:** \`${NPM_RESULT}\` (dist-tag: \`${NPM_TAG}\`)"
-            echo ""
-            echo "### Verification commands"
-            echo '```bash'
-            echo "gh release verify ${TAG}"
-            echo "npm view synten dist-tags"
-            echo '```'
+            echo "- **Dist-tag:** \`${NPM_TAG}\`"
+            echo "- **Verify:** \`npm view synten dist-tags\`"
           } >> "${GITHUB_STEP_SUMMARY}"
