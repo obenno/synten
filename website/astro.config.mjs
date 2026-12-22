@@ -11,6 +11,7 @@ export default defineConfig({
       title: "synten",
       description:
         "Native Rust reimplementation of JCVI's MCscan (jcvi.compara) comparative-genomics synteny module with upstream LAST.",
+      favicon: "/favicon.svg",
       logo: {
         src: "./src/assets/synten-logo.svg",
         alt: "synten logo",
