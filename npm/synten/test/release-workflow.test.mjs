@@ -344,15 +344,21 @@ cp "$file" "$2"
   assert.equal(run().status, 22);
 });
 
-test("ci.yml includes workflow_dispatch, Windows (stable), SYNTEN_REQUIRE_WIN32_RESOURCE, and Dependabot updates github-actions on dev", () => {
+test("ci.yml includes workflow_dispatch, Windows (stable), macos-latest, SYNTEN_REQUIRE_WIN32_RESOURCE, and Dependabot updates github-actions on dev", () => {
   const ciYaml = fs.readFileSync(CI_YML, "utf8");
   const ciJobs = extractWorkflowJobs(ciYaml);
   assert.match(ciYaml, /^\s+workflow_dispatch:/m);
   assert.match(ciYaml, /bump-version\.mjs --check/);
+  assert.match(ciYaml, /name:\s*macOS \(stable\)\s+os:\s*macos-latest/);
   assert.match(ciYaml, /name:\s*Windows \(stable\)/);
   assert.match(ciYaml, /os:\s*windows-2025/);
   assert.match(ciJobs.check, /^\s+SYNTEN_REQUIRE_WIN32_RESOURCE:\s*"?1"?\s*$/m);
   assert.match(ciYaml, /if: runner\.os == 'Windows'\s+shell: bash\s+run: node --test --test-name-pattern='\^CLI launcher resolves bundled platform package' npm\/synten\/test\/launcher\.test\.mjs/);
+
+  const releaseYaml = fs.readFileSync(RELEASE_YML, "utf8");
+  const releaseJobs = extractWorkflowJobs(releaseYaml);
+  assert.match(releaseJobs.build, /^\s+MACOSX_DEPLOYMENT_TARGET:\s*"11\.0"\s*$/m);
+  assert.match(releaseJobs.build, /target:\s*aarch64-apple-darwin\s+os:\s*macos-latest/);
 
   const depYaml = fs.readFileSync(DEPENDABOT_YML, "utf8");
   assert.match(depYaml, /package-ecosystem:\s*"github-actions"/);

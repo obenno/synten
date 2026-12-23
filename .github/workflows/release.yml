@@ -82,6 +82,8 @@ jobs:
     timeout-minutes: 45
     permissions:
       contents: read
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
     strategy:
       fail-fast: false
       matrix:
@@ -108,7 +110,7 @@ jobs:
             archive_ext: tar.gz
             exe_ext: ""
           - target: aarch64-apple-darwin
-            os: macos-15
+            os: macos-latest
             platform_slug: darwin-arm64
             primary: "false"
             glibc_max: ""

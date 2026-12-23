@@ -62,7 +62,7 @@ jobs:
             components: ""
             run_clippy: false
           - name: macOS (stable)
-            os: macos-15
+            os: macos-latest
             toolchain: stable
             components: clippy
             run_clippy: true
