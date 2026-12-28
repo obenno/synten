@@ -26,7 +26,7 @@ Read https://obenno.github.io/synten/llms.txt (or fallback to `synten --help` an
 
 1. Pre-flight & install:
    - Check `synten --version`. If missing, detect OS/arch and install non-interactively in user space:
-     - Linux/macOS/Windows x64 (`v0.2.0+`): prefer `npx -y synten --version` or download the matching archive (`.tar.gz` on Linux/macOS, `.zip` on Windows x64) + `SHA256SUMS.txt` from https://github.com/obenno/synten/releases (verify SHA-256) or `cargo install --git https://github.com/obenno/synten.git --locked` (requires external LAST for live runs).
+     - Linux/macOS/Windows x64 (`v0.2.0+`): prefer `npx -y @axonflux/synten --version` or download the matching archive (`.tar.gz` on Linux/macOS, `.zip` on Windows x64) + `SHA256SUMS.txt` from https://github.com/obenno/synten/releases (verify SHA-256) or `cargo install --git https://github.com/obenno/synten.git --locked` (requires external LAST for live runs).
      - Windows ARM64: run the `x64` bundle via Prism emulation, run inside WSL2 (Linux bundle), or use Cargo for offline saved-hit workflows.
    - Never run `sudo`, scaffold a new app, or overwrite existing output directories silently.
 

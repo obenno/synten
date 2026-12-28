@@ -21,7 +21,7 @@ The table below defines what `synten` validates and supports versus workflows th
 | JCVI `MCscan` drop-in CLI (`catalog ortholog`, `synteny ...`) | Validated | Accepts both nested JCVI subcommands and flat aliases (`ortholog`, `scan`, `liftover`, `simple`), plus snake_case and kebab-case flags. |
 | Dotplots, karyotype plots, and graphics rendering | Out of scope | Plotting is intentionally omitted so `synten` stays headless and lightweight. `--no_dotplot` is accepted as a no-op; feed `.simple` and `.anchors` into downstream plotting tools. |
 | `MCScanX` algorithm compatibility | Out of scope | `synten` implements JCVI `MCscan` (`jcvi.compara`), not the distinct `MCScanX` scoring/chaining algorithm. |
-| Native Windows x64 LAST bundling | Validated (`v0.2.0+`) | Prebuilt `.zip` archives and `synten-win32-x64` bundle statically linked `synten.exe`, `lastdb.exe`, and `lastal.exe` (Windows 10/11 built-in UCRT only; Windows ARM64 via Prism/WSL2/Cargo). |
+| Native Windows x64 LAST bundling | Validated (`v0.2.0+`) | Prebuilt `.zip` archives and `@axonflux/synten-win32-x64` bundle statically linked `synten.exe`, `lastdb.exe`, and `lastal.exe` (Windows 10/11 built-in UCRT only; Windows ARM64 via Prism/WSL2/Cargo). |
 
 ## Choose an execution mode
 
@@ -48,7 +48,7 @@ Choose the distribution channel that matches your operating system and licensing
 
 | Channel | Targets | Bundles LAST `v1655` | License scope | Best for |
 |---|---|---|---|---|
-| **npm** (`npx synten` / `npm i -g synten`) | Linux `x64`/`arm64`, macOS `x64`/`arm64`, Windows `x64` (`v0.2.0+`) | Yes (via platform `optionalDependencies`) | `MIT OR Apache-2.0` + `GPL-3.0-or-later` aggregate | Turnkey CLI install on workstations and Node-based workflows |
+| **npm** (`npx @axonflux/synten` / `npm i -g @axonflux/synten`) | Linux `x64`/`arm64`, macOS `x64`/`arm64`, Windows `x64` (`v0.2.0+`) | Yes (via platform `optionalDependencies`) | `MIT OR Apache-2.0` + `GPL-3.0-or-later` aggregate | Turnkey CLI install on workstations and Node-based workflows |
 | **Standalone CLI archives** (GitHub Releases) | Linux `x64`/`arm64`, macOS `x64`/`arm64` (`.tar.gz`), Windows `x64` (`.zip`, `v0.2.0+`) | Yes (`bin/lastdb[.exe]`, `bin/lastal[.exe]`) | `MIT OR Apache-2.0` + `GPL-3.0-or-later` aggregate | HPC clusters, containers, air-gapped servers, no Node/Rust required |
 | **Cargo Git build** (`cargo install --git ...`) | Linux, macOS, Windows (Rust `>= 1.85`) | No (external LAST or offline mode) | Pure `MIT OR Apache-2.0` (0 GPL files) | Pure-Rust environments, Windows native offline mode, custom LAST versions |
 

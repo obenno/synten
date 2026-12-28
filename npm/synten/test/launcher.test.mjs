@@ -32,11 +32,11 @@ function writeExecutable(filePath, content = "#!/bin/sh\nexit 0\n") {
 }
 
 test("maps supported Linux, macOS, and Windows x64 platform/arch pairs to platform package names", () => {
-  assert.equal(getPlatformPackageName("linux", "x64"), "synten-linux-x64");
-  assert.equal(getPlatformPackageName("linux", "arm64"), "synten-linux-arm64");
-  assert.equal(getPlatformPackageName("darwin", "x64"), "synten-darwin-x64");
-  assert.equal(getPlatformPackageName("darwin", "arm64"), "synten-darwin-arm64");
-  assert.equal(getPlatformPackageName("win32", "x64"), "synten-win32-x64");
+  assert.equal(getPlatformPackageName("linux", "x64"), "@axonflux/synten-linux-x64");
+  assert.equal(getPlatformPackageName("linux", "arm64"), "@axonflux/synten-linux-arm64");
+  assert.equal(getPlatformPackageName("darwin", "x64"), "@axonflux/synten-darwin-x64");
+  assert.equal(getPlatformPackageName("darwin", "arm64"), "@axonflux/synten-darwin-arm64");
+  assert.equal(getPlatformPackageName("win32", "x64"), "@axonflux/synten-win32-x64");
 });
 
 test("returns null for unsupported platforms and architectures", () => {
@@ -93,14 +93,14 @@ test("resolveSynten prefers SYNTEN_BINARY_PATH override and validates existence"
 
 test("resolveSynten resolves bundled platform optional package and sets bundledLastDir", (t) => {
   const dir = makeTempDir(t);
-  const bundledBin = writeExecutable(path.join(dir, "synten-linux-x64", "bin", "synten"));
+  const bundledBin = writeExecutable(path.join(dir, "@axonflux", "synten-linux-x64", "bin", "synten"));
 
   const resolved = resolveSynten({
     platform: "linux",
     arch: "x64",
     env: { PATH: "" },
     resolvePackage: (specifier) => {
-      assert.equal(specifier, "synten-linux-x64/bin/synten");
+      assert.equal(specifier, "@axonflux/synten-linux-x64/bin/synten");
       return bundledBin;
     },
   });
@@ -109,14 +109,16 @@ test("resolveSynten resolves bundled platform optional package and sets bundledL
   assert.equal(resolved.bundledLastDir, path.dirname(bundledBin));
   assert.equal(resolved.source, "platform-package");
 
-  // Windows x64 resolves synten-win32-x64/bin/synten.exe
-  const winBundledBin = writeExecutable(path.join(dir, "synten-win32-x64", "bin", "synten.exe"));
+  // Windows x64 resolves @axonflux/synten-win32-x64/bin/synten.exe
+  const winBundledBin = writeExecutable(
+    path.join(dir, "@axonflux", "synten-win32-x64", "bin", "synten.exe"),
+  );
   const winResolved = resolveSynten({
     platform: "win32",
     arch: "x64",
     env: { PATH: "" },
     resolvePackage: (specifier) => {
-      assert.equal(specifier, "synten-win32-x64/bin/synten.exe");
+      assert.equal(specifier, "@axonflux/synten-win32-x64/bin/synten.exe");
       return winBundledBin;
     },
   });
@@ -301,20 +303,21 @@ test("CLI launcher resolves bundled platform package and injects SYNTEN_LAST_DIR
   }
 
   const dir = makeTempDir(t);
-  const pkgRoot = path.join(dir, "node_modules", "synten");
+  const pkgRoot = path.join(dir, "node_modules", "@axonflux", "synten");
   fs.mkdirSync(path.join(pkgRoot, "bin"), { recursive: true });
   fs.mkdirSync(path.join(pkgRoot, "lib"), { recursive: true });
   fs.copyFileSync(LAUNCHER_BIN, path.join(pkgRoot, "bin", "synten.js"));
   fs.copyFileSync(LAUNCHER_LIB, path.join(pkgRoot, "lib", "resolve.js"));
   fs.writeFileSync(
     path.join(pkgRoot, "package.json"),
-    JSON.stringify({ name: "synten", version: "0.1.0" }),
+    JSON.stringify({ name: "@axonflux/synten", version: "0.1.0" }),
   );
 
-  const platformBinDir = path.join(dir, "node_modules", pkgName, "bin");
+  const platformPkgRoot = path.join(dir, "node_modules", ...pkgName.split("/"));
+  const platformBinDir = path.join(platformPkgRoot, "bin");
   fs.mkdirSync(platformBinDir, { recursive: true });
   fs.writeFileSync(
-    path.join(dir, "node_modules", pkgName, "package.json"),
+    path.join(platformPkgRoot, "package.json"),
     JSON.stringify({ name: pkgName, version: "0.1.0" }),
   );
   const exeName = process.platform === "win32" ? "synten.exe" : "synten";
@@ -402,7 +405,8 @@ test("npm launcher and platform package manifests stay aligned and GPL-compliant
   const mainPkg = JSON.parse(
     fs.readFileSync(path.resolve(__dirname, "..", "package.json"), "utf8"),
   );
-  assert.equal(mainPkg.name, "synten");
+  assert.equal(mainPkg.name, "@axonflux/synten");
+  assert.equal(mainPkg.publishConfig?.access, "public");
   assert.equal(mainPkg.license, "MIT OR Apache-2.0");
   assert.equal(mainPkg.dependencies, undefined, "launcher must have zero runtime dependencies");
   assert.equal(mainPkg.scripts?.postinstall, undefined, "launcher must have no postinstall hook");
@@ -416,7 +420,7 @@ test("npm launcher and platform package manifests stay aligned and GPL-compliant
   ];
 
   for (const [slug, expectedOs, expectedCpu] of expectedPlatforms) {
-    const pkgName = `synten-${slug}`;
+    const pkgName = `@axonflux/synten-${slug}`;
     assert.equal(mainPkg.optionalDependencies[pkgName], mainPkg.version);
 
     const platPkg = JSON.parse(
@@ -426,6 +430,7 @@ test("npm launcher and platform package manifests stay aligned and GPL-compliant
       ),
     );
     assert.equal(platPkg.name, pkgName);
+    assert.equal(platPkg.publishConfig?.access, "public");
     assert.equal(platPkg.version, mainPkg.version);
     assert.deepEqual(platPkg.os, [expectedOs]);
     assert.deepEqual(platPkg.cpu, [expectedCpu]);

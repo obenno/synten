@@ -9,7 +9,7 @@ Run your first synteny workflow using either **live LAST alignment** (starting f
 
 - `synten` available via either published distribution channel (see [Installation](/synten/getting-started/installation/)):
   - **Standalone CLI (from GitHub Releases):** `synten` extracted from `synten-<version>-<target>.tar.gz` (run `synten ...` or `./synten-<version>-<target>/bin/synten ...`).
-  - **npm package:** installed globally (`npm install -g synten` → run `synten ...`) or invoked directly without global install (`npx synten ...`). Every command below accepts `npx synten` in place of `synten` and produces byte-identical outputs.
+  - **npm package:** installed globally (`npm install -g @axonflux/synten` → run `synten ...`) or invoked directly without global install (`npx @axonflux/synten ...`). Every command below accepts `npx @axonflux/synten` in place of `synten` and produces byte-identical outputs.
 - For **live LAST alignment**: bundled or external `lastdb`/`lastal`, plus paired 6-column BED (`<species>.bed`) and FASTA (`<species>.pep` for proteins or `<species>.cds` for coding sequences) files whose gene IDs match column 4 of the BED files.
 - For **offline saved-hit mode**: `<A>.bed`, `<B>.bed`, and `<A>.<B>.last` (plain text, `.zst`, or `.gz`).
 

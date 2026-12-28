@@ -1,16 +1,16 @@
-# `synten`
+# `@axonflux/synten`
 
 Native Rust comparative-genomics synteny engine reproducing JCVI's Python `MCscan` (`jcvi.compara`) workflow using upstream LAST (`lastdb` / `lastal`) as external native executables.
 
 ## Installation
 
 ```bash
-npm install -g synten
+npm install -g @axonflux/synten
 # or run via npx
-npx synten --help
+npx @axonflux/synten --help
 ```
 
-On supported **Linux (`x64`, `arm64`)**, **macOS (`x64`, `arm64`)**, and **Windows (`x64`, `v0.2.0+`)** systems, npm installs the matching optional platform package (`synten-<os>-<cpu>`) containing prebuilt native `synten`, `lastdb`, and `lastal` binaries — no postinstall network downloads, no Python runtime, and no separate LAST installation required.
+On supported **Linux (`x64`, `arm64`)**, **macOS (`x64`, `arm64`)**, and **Windows (`x64`, `v0.2.0+`)** systems, npm installs the matching optional platform package (`@axonflux/synten-<os>-<cpu>`) containing prebuilt native `synten`, `lastdb`, and `lastal` binaries — no postinstall network downloads, no Python runtime, and no separate LAST installation required.
 
 > Do not pass `--no-optional` / `--omit=optional` if you want the bundled native binaries.
 
@@ -44,4 +44,4 @@ The npm launcher automatically falls back to a native `synten` (`synten.exe` on 
 ## Licensing
 
 - **`synten` (Rust engine & this npm launcher):** dual-licensed under `MIT OR Apache-2.0`.
-- **Bundled upstream LAST (`lastdb` / `lastal`, v1655, `mcfrith/last@7485309`, with minimal `#ifdef _WIN32` portability patches)** in the optional platform packages (`synten-linux-*`, `synten-darwin-*`, `synten-win32-x64`): licensed under `GPL-3.0-or-later`. Platform packages carry SPDX license `(MIT OR Apache-2.0) AND GPL-3.0-or-later` and include `LICENSE-MIT`, `LICENSE-APACHE`, `COPYING.GPL-3.0`, `NOTICE`, `LAST_BUILD_INFO.txt`, `build-last.sh`, and `README.md`. Matching unified corresponding source (`last-1655-source.tar.gz`) and `build-last.sh` are published alongside each GitHub Release.
+- **Bundled upstream LAST (`lastdb` / `lastal`, v1655, `mcfrith/last@7485309`, with minimal `#ifdef _WIN32` portability patches)** in the optional platform packages (`@axonflux/synten-linux-*`, `@axonflux/synten-darwin-*`, `@axonflux/synten-win32-x64`): licensed under `GPL-3.0-or-later`. Platform packages carry SPDX license `(MIT OR Apache-2.0) AND GPL-3.0-or-later` and include `LICENSE-MIT`, `LICENSE-APACHE`, `COPYING.GPL-3.0`, `NOTICE`, `LAST_BUILD_INFO.txt`, `build-last.sh`, and `README.md`. Matching unified corresponding source (`last-1655-source.tar.gz`) and `build-last.sh` are published alongside each GitHub Release.

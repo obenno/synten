@@ -5,11 +5,11 @@ const os = require("node:os");
 const path = require("node:path");
 
 const PLATFORM_PACKAGES = Object.freeze({
-  "linux:x64": "synten-linux-x64",
-  "linux:arm64": "synten-linux-arm64",
-  "darwin:x64": "synten-darwin-x64",
-  "darwin:arm64": "synten-darwin-arm64",
-  "win32:x64": "synten-win32-x64",
+  "linux:x64": "@axonflux/synten-linux-x64",
+  "linux:arm64": "@axonflux/synten-linux-arm64",
+  "darwin:x64": "@axonflux/synten-darwin-x64",
+  "darwin:arm64": "@axonflux/synten-darwin-arm64",
+  "win32:x64": "@axonflux/synten-win32-x64",
 });
 
 class ResolutionError extends Error {
@@ -119,7 +119,7 @@ function formatMissingBinaryMessage(platform, arch, pkgName) {
       `synten: could not find the bundled native binary package "${pkgName}" for ${platform}/${arch}, and no native "synten" executable was found on PATH.`,
     );
     lines.push(
-      `  - Reinstall without disabling optional dependencies (avoid --no-optional / --omit=optional): npm install -g synten`,
+      `  - Reinstall without disabling optional dependencies (avoid --no-optional / --omit=optional): npm install -g @axonflux/synten`,
     );
   } else {
     lines.push(

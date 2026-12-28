@@ -69,28 +69,28 @@ Prebuilt archives are published on [GitHub Releases](https://github.com/obenno/s
 
 ## Install via npm (Linux, macOS, and Windows x64)
 
-The `synten` npm package is a thin JavaScript CLI launcher published to the npm registry alongside five platform-specific optional dependencies (`synten-linux-x64`, `synten-linux-arm64`, `synten-darwin-x64`, `synten-darwin-arm64`, `synten-win32-x64`) bundling `synten`, `lastdb`, and `lastal` with zero `postinstall` network downloads.
+The `@axonflux/synten` npm package is a thin JavaScript CLI launcher published to the npm registry alongside five platform-specific optional dependencies (`@axonflux/synten-linux-x64`, `@axonflux/synten-linux-arm64`, `@axonflux/synten-darwin-x64`, `@axonflux/synten-darwin-arm64`, `@axonflux/synten-win32-x64`) bundling `synten`, `lastdb`, and `lastal` with zero `postinstall` network downloads.
 
 ### Option 1: Run on demand with `npx`
 
 ```bash
-npx synten --version
-npx synten ortholog A B --dbtype prot --cpus 8 --out-dir out
+npx @axonflux/synten --version
+npx @axonflux/synten ortholog A B --dbtype prot --cpus 8 --out-dir out
 ```
 
 ### Option 2: Install globally as a CLI command
 
 ```bash
-npm install -g synten
+npm install -g @axonflux/synten
 synten --version
 ```
 
 ### Option 3: Install in a Node.js project
 
-Add `synten` to a project's `package.json` to pin the exact version in `package-lock.json` and invoke `synten` from npm scripts or Node subprocesses:
+Add `@axonflux/synten` to a project's `package.json` to pin the exact version in `package-lock.json` and invoke `synten` from npm scripts or Node subprocesses:
 
 ```bash
-npm install synten
+npm install @axonflux/synten
 npx synten --version
 ```
 
@@ -126,7 +126,7 @@ synten --version
 
 ## Run on Windows
 
-Native Windows x64 standalone `.zip` archives and the `synten-win32-x64` npm package (`v0.2.0+`) ship statically linked `synten.exe`, `lastdb.exe`, and `lastal.exe` requiring no VC++ Redistributable, MinGW DLLs, Cygwin, or WSL.
+Native Windows x64 standalone `.zip` archives and the `@axonflux/synten-win32-x64` npm package (`v0.2.0+`) ship statically linked `synten.exe`, `lastdb.exe`, and `lastal.exe` requiring no VC++ Redistributable, MinGW DLLs, Cygwin, or WSL.
 
 ### Standalone Windows `.zip` (PowerShell)
 

@@ -536,11 +536,11 @@ test("package-release.sh assembles compliant archives, packs npm tarballs, and p
   const slug = `${process.platform}-${process.arch}`;
   const standaloneArchive = path.join(outDir, `synten-0.1.0-${target}.tar.gz`);
   const standaloneShaPath = `${standaloneArchive}.sha256`;
-  const platformArchive = path.join(outDir, `synten-${slug}-0.1.0.tgz`);
+  const platformArchive = path.join(outDir, `axonflux-synten-${slug}-0.1.0.tgz`);
   assert.ok(fs.existsSync(standaloneArchive));
   assert.ok(fs.existsSync(standaloneShaPath));
   assert.ok(fs.existsSync(platformArchive));
-  assert.ok(fs.existsSync(path.join(outDir, "synten-0.1.0.tgz")));
+  assert.ok(fs.existsSync(path.join(outDir, "axonflux-synten-0.1.0.tgz")));
 
   const standaloneEntries = listTarEntries(standaloneArchive);
   assert.ok(
@@ -565,7 +565,7 @@ test("package-release.sh assembles compliant archives, packs npm tarballs, and p
   assert.equal(info, infoBefore.replace(/^corresponding_source_url=.*$/m, `corresponding_source_url=${sourceUrl}`));
   assert.equal(readTarEntry(platformArchive, "package/NOTICE"), notice);
   assert.equal(readTarEntry(platformArchive, "package/LAST_BUILD_INFO.txt"), info);
-  assert.equal(readTarEntry(path.join(outDir, "synten-0.1.0.tgz"), "package/NOTICE"), noticeBefore);
+  assert.equal(readTarEntry(path.join(outDir, "axonflux-synten-0.1.0.tgz"), "package/NOTICE"), noticeBefore);
   assert.equal(fs.readFileSync(path.join(repo, "NOTICE"), "utf8"), noticeBefore);
   assert.equal(fs.readFileSync(path.join(lastDir, "LAST_BUILD_INFO.txt"), "utf8"), infoBefore);
 
@@ -631,7 +631,7 @@ test("package-release.sh assembles compliant Windows .zip archive and win32-x64 
 
   const zipArchive = path.join(outDir, `${root}.zip`);
   const zipShaPath = `${zipArchive}.sha256`;
-  const platTgz = path.join(outDir, `synten-win32-x64-${version}.tgz`);
+  const platTgz = path.join(outDir, `axonflux-synten-win32-x64-${version}.tgz`);
   assert.ok(fs.existsSync(zipArchive));
   assert.ok(fs.existsSync(zipShaPath));
   assert.ok(fs.existsSync(platTgz));
