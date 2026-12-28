@@ -1,6 +1,6 @@
 {
   "name": "@axonflux/synten",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "publishConfig": {
     "access": "public"
   },
@@ -39,11 +39,11 @@
     "node": ">=18"
   },
   "optionalDependencies": {
-    "@axonflux/synten-linux-x64": "0.2.0",
-    "@axonflux/synten-linux-arm64": "0.2.0",
-    "@axonflux/synten-darwin-x64": "0.2.0",
-    "@axonflux/synten-darwin-arm64": "0.2.0",
-    "@axonflux/synten-win32-x64": "0.2.0"
+    "@axonflux/synten-linux-x64": "0.2.1",
+    "@axonflux/synten-linux-arm64": "0.2.1",
+    "@axonflux/synten-darwin-x64": "0.2.1",
+    "@axonflux/synten-darwin-arm64": "0.2.1",
+    "@axonflux/synten-win32-x64": "0.2.1"
   },
   "scripts": {
     "test": "node --test test/*.test.mjs"
