@@ -1,11 +1,11 @@
-# `synten-darwin-x64`
+# `@axonflux/synten-darwin-x64`
 
-Platform binary package for [`synten`](https://github.com/obenno/synten) on **macOS (`x64`)**.
+Platform binary package for [`@axonflux/synten`](https://github.com/obenno/synten) on **macOS (`x64`)**.
 
-This package is installed automatically as an optional dependency of `synten`; you normally do not need to install it directly:
+This package is installed automatically as an optional dependency of `@axonflux/synten`; you normally do not need to install it directly:
 
 ```bash
-npm install -g synten
+npm install -g @axonflux/synten
 ```
 
 ## Bundled Binaries & Licensing Boundary

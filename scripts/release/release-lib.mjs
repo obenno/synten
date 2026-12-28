@@ -26,14 +26,25 @@ export const PLATFORM_SLUGS = Object.freeze([
   "win32-x64",
 ]);
 
+export const NPM_LAUNCHER_PACKAGE = "@axonflux/synten";
+
 export const PLATFORM_PACKAGE_NAMES = Object.freeze(
-  PLATFORM_SLUGS.map((slug) => `synten-${slug}`),
+  PLATFORM_SLUGS.map((slug) => `@axonflux/synten-${slug}`),
 );
 
 export const ALL_NPM_PACKAGES = Object.freeze([
   ...PLATFORM_PACKAGE_NAMES,
-  "synten",
+  NPM_LAUNCHER_PACKAGE,
 ]);
+
+/**
+ * Compute the exact tarball filename emitted by `npm pack` for a package name & version.
+ * For scoped packages (`@scope/pkg`), npm strips `@` and replaces `/` with `-`.
+ */
+export function npmTarballFilename(packageName, version) {
+  const stem = packageName.replace(/^@/, "").replace("/", "-");
+  return `${stem}-${version}.tgz`;
+}
 
 const SEMVER_RE =
   /^([0-9]+)\.([0-9]+)\.([0-9]+)(?:-(rc|beta|alpha)\.([0-9A-Za-z.-]+))?$/;
@@ -1037,9 +1048,8 @@ function runPublishNpm(args) {
 
   try {
     // 1. Publish all 5 platform sub-packages FIRST
-    for (const slug of PLATFORM_SLUGS) {
-      const pkgName = `synten-${slug}`;
-      publishOne(pkgName, `${pkgName}-${version}.tgz`);
+    for (const pkgName of PLATFORM_PACKAGE_NAMES) {
+      publishOne(pkgName, npmTarballFilename(pkgName, version));
     }
 
     // 2. Confirm all 5 platform packages are visible on registry CDN before root launcher
@@ -1048,9 +1058,9 @@ function runPublishNpm(args) {
     }
 
     // 3. Publish root thin launcher package
-    publishOne("synten", `synten-${version}.tgz`);
-    waitForNpmPackageVersion("synten", version);
-    verifyNpmDistTags("synten", npmTag, version, channel);
+    publishOne(NPM_LAUNCHER_PACKAGE, npmTarballFilename(NPM_LAUNCHER_PACKAGE, version));
+    waitForNpmPackageVersion(NPM_LAUNCHER_PACKAGE, version);
+    verifyNpmDistTags(NPM_LAUNCHER_PACKAGE, npmTag, version, channel);
   } finally {
     if (tempNpmrc && fs.existsSync(tempNpmrc)) {
       fs.rmSync(tempNpmrc, { force: true });

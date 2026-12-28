@@ -269,8 +269,8 @@ jobs:
           NPM_TAG: ${{ needs.prepare.outputs.npm_tag }}
         run: |
           set -euo pipefail
-          plat_tgz="synten-${PLATFORM_SLUG}-${RELEASE_VERSION}.tgz"
-          main_tgz="synten-${RELEASE_VERSION}.tgz"
+          plat_tgz="axonflux-synten-${PLATFORM_SLUG}-${RELEASE_VERSION}.tgz"
+          main_tgz="axonflux-synten-${RELEASE_VERSION}.tgz"
 
           npm publish "./dist/${plat_tgz}" \
             --dry-run --offline --ignore-scripts --access public --tag "${NPM_TAG}"
@@ -341,11 +341,11 @@ jobs:
           ls -la
 
           # Verify standalone archive and npm tarball checksums emitted by each build leg
-          for sha_file in synten-*.tar.gz.sha256 synten-*.zip.sha256 synten-*.tgz.sha256; do
+          for sha_file in synten-*.tar.gz.sha256 synten-*.zip.sha256 axonflux-synten-*.tgz.sha256; do
             sha256sum -c "$sha_file"
           done
           # Keep release assets clean; all .tgz digests are recorded in SHA256SUMS.txt
-          rm -f synten-*.tgz.sha256
+          rm -f axonflux-synten-*.tgz.sha256
 
           # Verify GPLv3 §6(d) corresponding source archive, sidecar checksum, and build script
           test -s last-1655-source.tar.gz
@@ -363,9 +363,9 @@ jobs:
           done
           test -s "synten-${RELEASE_VERSION}-x86_64-pc-windows-msvc.zip"
           for slug in linux-x64 linux-arm64 darwin-x64 darwin-arm64 win32-x64; do
-            test -s "synten-${slug}-${RELEASE_VERSION}.tgz"
+            test -s "axonflux-synten-${slug}-${RELEASE_VERSION}.tgz"
           done
-          test -s "synten-${RELEASE_VERSION}.tgz"
+          test -s "axonflux-synten-${RELEASE_VERSION}.tgz"
 
           # Generate deterministic aggregated SHA256SUMS.txt
           LC_ALL=C sh -c 'sha256sum synten-*.tar.gz *.zip *.tgz last-1655-source.tar.gz last-1655-source.tar.gz.sha256 build-last.sh > SHA256SUMS.txt'
@@ -470,7 +470,7 @@ jobs:
     timeout-minutes: 20
     environment:
       name: npm-publish
-      url: https://www.npmjs.com/package/synten
+      url: https://www.npmjs.com/package/@axonflux/synten
     permissions:
       contents: read
       id-token: write
@@ -548,8 +548,8 @@ jobs:
             --expected-sums-sha256 "${EXPECTED_SUMS_SHA256}"
 
           {
-            echo "## synten@${RELEASE_VERSION} verified on npm"
+            echo "## @axonflux/synten@${RELEASE_VERSION} verified on npm"
             echo ""
             echo "- **Dist-tag:** \`${NPM_TAG}\`"
-            echo "- **Verify:** \`npm view synten dist-tags\`"
+            echo "- **Verify:** \`npm view @axonflux/synten dist-tags\`"
           } >> "${GITHUB_STEP_SUMMARY}"

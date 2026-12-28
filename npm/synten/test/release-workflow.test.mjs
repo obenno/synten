@@ -9,9 +9,11 @@ import { fileURLToPath } from "node:url";
 
 import {
   ALL_NPM_PACKAGES,
+  NPM_LAUNCHER_PACKAGE,
   PLATFORM_SLUGS,
   checkNpmMonotonicity,
   compareSemver,
+  npmTarballFilename,
   parseReleaseRef,
   parseSemver,
   readCargoVersion,
@@ -262,7 +264,7 @@ test("release.yml builds once offline from the primary export and checksums all 
 
   // Run the workflow's aggregate checksum command on a minimal release inventory.
   const dir = makeTempDir(t);
-  const files = ["synten-test.tar.gz", "synten-test.zip", "synten-test.tgz",
+  const files = ["synten-test.tar.gz", "synten-test.zip", "axonflux-synten-test.tgz",
     "last-1655-source.tar.gz", "last-1655-source.tar.gz.sha256", "build-last.sh"];
   for (const file of files) fs.writeFileSync(path.join(dir, file), file);
   const line = stage.split("\n").find((s) => s.includes("> SHA256SUMS.txt"));
@@ -546,17 +548,26 @@ test("bumpRepoVersion updates all tracked manifests in lockstep and detects drif
   // Mutating a single optionalDependency breaks SSOT with clear diagnostics
   const mainPath = path.join(dir, "npm", "synten", "package.json");
   const mainPkg = JSON.parse(fs.readFileSync(mainPath, "utf8"));
-  mainPkg.optionalDependencies["synten-darwin-arm64"] = "0.1.0";
+  mainPkg.optionalDependencies["@axonflux/synten-darwin-arm64"] = "0.1.0";
   fs.writeFileSync(mainPath, JSON.stringify(mainPkg, null, 2) + "\n");
   assert.throws(
     () => verifyVersionSsot(dir, "0.2.0-rc.1"),
-    /optionalDependencies\.synten-darwin-arm64/,
+    /optionalDependencies\.@axonflux\/synten-darwin-arm64/,
   );
 });
 
 // ---------------------------------------------------------------------------
 // 4. npm monotonicity & SemVer comparator tests
 // ---------------------------------------------------------------------------
+
+test("npmTarballFilename matches npm pack naming for scoped and unscoped packages", () => {
+  assert.equal(npmTarballFilename("@axonflux/synten", "0.2.0"), "axonflux-synten-0.2.0.tgz");
+  assert.equal(
+    npmTarballFilename("@axonflux/synten-win32-x64", "0.2.0-rc.1"),
+    "axonflux-synten-win32-x64-0.2.0-rc.1.tgz",
+  );
+  assert.equal(NPM_LAUNCHER_PACKAGE, "@axonflux/synten");
+});
 
 test("checkNpmMonotonicity allows new/newer versions and blocks duplicates or stable downgrades", () => {
   assert.equal(compareSemver("0.2.0", "0.2.0-rc.1"), 1);
@@ -565,7 +576,7 @@ test("checkNpmMonotonicity allows new/newer versions and blocks duplicates or st
   // Brand-new unpublished package
   assert.equal(
     checkNpmMonotonicity({
-      packageName: "synten",
+      packageName: "@axonflux/synten",
       version: "0.1.0",
       channel: "stable",
       publishedVersions: [],
@@ -576,7 +587,7 @@ test("checkNpmMonotonicity allows new/newer versions and blocks duplicates or st
   // Stable newer than existing stable & rc
   assert.equal(
     checkNpmMonotonicity({
-      packageName: "synten",
+      packageName: "@axonflux/synten",
       version: "0.2.0",
       channel: "stable",
       publishedVersions: ["0.1.0", "0.2.0-rc.1"],
@@ -588,7 +599,7 @@ test("checkNpmMonotonicity allows new/newer versions and blocks duplicates or st
   assert.throws(
     () =>
       checkNpmMonotonicity({
-        packageName: "synten",
+        packageName: "@axonflux/synten",
         version: "0.1.0",
         channel: "stable",
         publishedVersions: ["0.1.0"],
@@ -600,7 +611,7 @@ test("checkNpmMonotonicity allows new/newer versions and blocks duplicates or st
   assert.throws(
     () =>
       checkNpmMonotonicity({
-        packageName: "synten",
+        packageName: "@axonflux/synten",
         version: "0.1.5",
         channel: "stable",
         publishedVersions: ["0.1.0", "0.2.0"],
@@ -634,17 +645,20 @@ test("prerelease-only npm packages: prepare detects Windows duplicates, first pu
   const version = "0.2.0-rc.1";
   const { dir, bin, run } = stageNpmRelease(t, version, `
 if [[ $1 == publish ]]; then
-  name=\${2#./}
-  name=\${name%-$VERSION.tgz}
-  [[ $5 == --tag && $6 == next && ! -f $name.published ]]
-  echo "$name" >> publishes
-  : > "$name.published"
+  stem=\${2#./}
+  stem=\${stem%-$VERSION.tgz}
+  pkg="@\${stem%%-*}/\${stem#*-}"
+  [[ $5 == --tag && $6 == next && ! -f $stem.published ]]
+  echo "$pkg" >> publishes
+  : > "$stem.published"
   exit 0
 fi
 [[ $1 == view && $4 == --json && $5 == --prefer-online ]]
-[[ $2 == *@* ]] || exit 0  # no latest: bare npm view succeeds with empty stdout
+[[ $2 == @*/*@* ]] || exit 0  # no latest: bare npm view succeeds with empty stdout
 name=\${2%@*}
-if [[ $2 != "$name@$VERSION" || ! -f $name.published ]]; then
+stem=\${name#@}
+stem=\${stem/\\//-}
+if [[ $2 != "$name@$VERSION" || ! -f $stem.published ]]; then
   echo E404 >&2
   exit 1
 fi
@@ -658,7 +672,7 @@ esac
   assert.equal(sha256sum.status, 0, sha256sum.stderr);
   fs.symlinkSync(sha256sum.stdout.trim(), path.join(bin, "sha256sum"));
   const sums = ALL_NPM_PACKAGES.map((name) => {
-    const file = `${name}-${version}.tgz`;
+    const file = npmTarballFilename(name, version);
     fs.writeFileSync(path.join(dir, file), name);
     return `${createHash("sha256").update(name).digest("hex")}  ${file}\n`;
   }).join("");
@@ -666,11 +680,11 @@ esac
 
   const ready = run(["prepare"]);
   assert.equal(ready.status, 0, ready.stderr);
-  const windows = path.join(dir, "synten-win32-x64.published");
+  const windows = path.join(dir, "axonflux-synten-win32-x64.published");
   fs.writeFileSync(windows, "");
   const duplicate = run(["prepare"]);
   assert.equal(duplicate.status, 1);
-  assert.match(duplicate.stderr, /synten-win32-x64@0\.2\.0-rc\.1" is already published/);
+  assert.match(duplicate.stderr, /@axonflux\/synten-win32-x64@0\.2\.0-rc\.1" is already published/);
   fs.unlinkSync(windows);
 
   const publish = (tags = { next: version }) => run([
@@ -678,10 +692,10 @@ esac
   ], { TAGS: JSON.stringify(tags) });
   const first = publish();
   assert.equal(first.status, 0, first.stderr);
-  assert.match(first.stdout, /Confirmed synten-win32-x64@0\.2\.0-rc\.1 is visible on npm \(attempt 1\/[\s\S]*Publishing synten@/);
+  assert.match(first.stdout, /Confirmed @axonflux\/synten-win32-x64@0\.2\.0-rc\.1 is visible on npm \(attempt 1\/[\s\S]*Publishing @axonflux\/synten@/);
   const retry = publish();
   assert.equal(retry.status, 0, retry.stderr);
-  assert.match(retry.stdout, /Skipping synten-win32-x64@0\.2\.0-rc\.1/);
+  assert.match(retry.stdout, /Skipping @axonflux\/synten-win32-x64@0\.2\.0-rc\.1/);
   const wrongTag = publish({ beta: version });
   assert.equal(wrongTag.status, 1);
   assert.match(wrongTag.stderr, /dist-tag "next"/);

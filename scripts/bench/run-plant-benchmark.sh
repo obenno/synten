@@ -22,7 +22,7 @@ Options:
   --data-dir <DIR>       Directory with gmax.{bed,pep}, mtru.{bed,pep} (default: <work-dir>/data; auto-fetched)
   --synten-bin <PATH>    Path to release synten binary (default: builds into <work-dir>/target)
   --last-dir <DIR>       Pinned LAST v1655 install dir w/ bin/{lastdb,lastal} (default: builds into <work-dir>/last-1655)
-  --dist-dir <DIR>       Dir w/ synten-<ver>.tgz + platform .tgz (default: packages into <work-dir>/dist)
+  --dist-dir <DIR>       Dir w/ axonflux-synten-<ver>.tgz + platform .tgz (default: packages into <work-dir>/dist)
   --jcvi-python <PATH>   Python executable w/ pinned jcvi@90e3811 + ortools (default: creates <work-dir>/venv-jcvi)
   --cpus <N>             Thread count for LAST / Rayon (default: 16)
   --out-json <PATH>      Output JSON summary path (default: <work-dir>/benchmark-results.json)
@@ -171,8 +171,8 @@ if [[ -z "$DIST_DIR" ]]; then
   DIST_DIR="${WORK_DIR}/dist"
   mkdir -p "$DIST_DIR"
   shopt -s nullglob
-  _pm=("${DIST_DIR}/synten-${HOST_SLUG}-"*.tgz)
-  _mm=("${DIST_DIR}/synten-"[0-9]*.tgz)
+  _pm=("${DIST_DIR}/axonflux-synten-${HOST_SLUG}-"*.tgz)
+  _mm=("${DIST_DIR}/axonflux-synten-"[0-9]*.tgz)
   shopt -u nullglob
   if [[ ${#_pm[@]} -eq 0 || ${#_mm[@]} -eq 0 ]]; then
     echo "==> Packaging local standalone + npm tarballs into ${DIST_DIR}"
@@ -220,8 +220,8 @@ command -v npm >/dev/null 2>&1 || die "npm is required"
 command -v python3 >/dev/null 2>&1 || die "python3 is required"
 
 shopt -s nullglob
-PLATFORM_MATCHES=("${DIST_DIR}/synten-${HOST_SLUG}-"*.tgz)
-MAIN_MATCHES=("${DIST_DIR}/synten-"[0-9]*.tgz)
+PLATFORM_MATCHES=("${DIST_DIR}/axonflux-synten-${HOST_SLUG}-"*.tgz)
+MAIN_MATCHES=("${DIST_DIR}/axonflux-synten-"[0-9]*.tgz)
 shopt -u nullglob
 [[ ${#PLATFORM_MATCHES[@]} -gt 0 ]] || die "npm platform tarball for ${HOST_SLUG} not found in ${DIST_DIR}"
 [[ ${#MAIN_MATCHES[@]} -gt 0 ]] || die "npm main tarball not found in ${DIST_DIR}"

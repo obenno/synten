@@ -17,13 +17,13 @@ A native Rust reimplementation of JCVI's `MCscan` (`jcvi.compara`) comparative-g
 Run directly via `npx` or install globally:
 
 ```bash
-npx synten --version
+npx @axonflux/synten --version
 # or
-npm install -g synten
+npm install -g @axonflux/synten
 synten --version
 ```
 
-The top-level `synten` npm package is a thin launcher that delegates to a platform-specific optional package bundling `synten`, `lastdb`, and `lastal` for Linux (`x64`, `arm64`), macOS (`x64`, `arm64`), and Windows (`x64`) with zero install-time network downloads.
+The top-level `@axonflux/synten` npm package is a thin launcher that delegates to a platform-specific optional package (`@axonflux/synten-<os>-<cpu>`) bundling `synten`, `lastdb`, and `lastal` for Linux (`x64`, `arm64`), macOS (`x64`, `arm64`), and Windows (`x64`) with zero install-time network downloads.
 
 ### 2. Standalone CLI Archives (GitHub Releases — Linux, macOS & Windows x64)
 

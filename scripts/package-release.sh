@@ -357,7 +357,8 @@ fi
 [[ -n "$VERSION" ]] || die "failed to determine package version"
 
 PLATFORM_SLUG="$(target_to_platform_slug "$TARGET")"
-PLATFORM_PKG_NAME="synten-${PLATFORM_SLUG}"
+PLATFORM_TGZ_STEM="axonflux-synten-${PLATFORM_SLUG}"
+MAIN_TGZ_STEM="axonflux-synten"
 PLATFORM_TEMPLATE="${REPO_ROOT}/npm/platforms/${PLATFORM_SLUG}/package.json"
 PLATFORM_README="${REPO_ROOT}/npm/platforms/${PLATFORM_SLUG}/README.md"
 BUILD_LAST_SCRIPT="${REPO_ROOT}/scripts/build-last.sh"
@@ -469,7 +470,7 @@ fs.writeFileSync(pkgPath, JSON.stringify(pkg, null, 2) + "\n");
 ' "${NPM_PLATFORM_STAGE}/package.json" "$VERSION"
 
 (cd "$NPM_PLATFORM_STAGE" && npm pack --silent --pack-destination "$OUT_DIR" >/dev/null)
-PLATFORM_TGZ="${OUT_DIR}/${PLATFORM_PKG_NAME}-${VERSION}.tgz"
+PLATFORM_TGZ="${OUT_DIR}/${PLATFORM_TGZ_STEM}-${VERSION}.tgz"
 require_file "$PLATFORM_TGZ" "npm platform tarball"
 
 NPM_MAIN_STAGE="${WORK_DIR}/npm-main"
@@ -498,7 +499,7 @@ fs.writeFileSync(pkgPath, JSON.stringify(pkg, null, 2) + "\n");
 ' "${NPM_MAIN_STAGE}/package.json" "$VERSION"
 
 (cd "$NPM_MAIN_STAGE" && npm pack --silent --pack-destination "$OUT_DIR" >/dev/null)
-MAIN_TGZ="${OUT_DIR}/synten-${VERSION}.tgz"
+MAIN_TGZ="${OUT_DIR}/${MAIN_TGZ_STEM}-${VERSION}.tgz"
 require_file "$MAIN_TGZ" "npm main launcher tarball"
 
 # ---------------------------------------------------------------------------
@@ -582,8 +583,8 @@ EOF
   NODE_BIN="$(command -v node)"
   NPM_SHIM="${SMOKE_NPM}/node_modules/.bin/synten"
   require_file "$NPM_SHIM" "installed npm .bin/synten shim"
-  NPM_LAUNCHER_JS="${SMOKE_NPM}/node_modules/synten/bin/synten.js"
-  require_file "$NPM_LAUNCHER_JS" "installed npm synten launcher script"
+  NPM_LAUNCHER_JS="${SMOKE_NPM}/node_modules/@axonflux/synten/bin/synten.js"
+  require_file "$NPM_LAUNCHER_JS" "installed npm @axonflux/synten launcher script"
   run_smoke_suite_for_runner "npm" "$SMOKE_NPM" "$NODE_BIN" "$NPM_LAUNCHER_JS"
 
   echo "==> All smoke tests passed!"

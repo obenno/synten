@@ -100,9 +100,9 @@ Every Linux/macOS `.tar.gz` and Windows `.zip` standalone archive **must** conta
 - `build-last.sh` — reproducible LAST build script copied from `scripts/build-last.sh`
 - `README.md` — project overview and usage documentation
 
-### B. npm Platform Optional Packages (`synten-<platform>`)
+### B. npm Platform Optional Packages (`@axonflux/synten-<platform>`)
 
-- **Top-level launcher package (`synten`):** Contains only JS launcher code,
+- **Top-level launcher package (`@axonflux/synten`):** Contains only JS launcher code,
   `README.md`, and `MIT OR Apache-2.0` license files (`LICENSE-MIT`,
   `LICENSE-APACHE`, `NOTICE`); contains **no** compiled binaries.
 - **Platform optional packages (Linux `x64`/`arm64`, macOS `x64`/`arm64`, Windows `x64`):**

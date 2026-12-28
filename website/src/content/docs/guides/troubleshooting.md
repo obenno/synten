@@ -55,7 +55,7 @@ Check these four root causes in order:
 
 ## Missing `lastdb` / `lastal` or npm optional package errors
 
-**Symptom:** Live alignment reports that `lastdb` or `lastal` cannot be found, or `npx synten` reports a missing `synten-<platform>` optional package.
+**Symptom:** Live alignment reports that `lastdb` or `lastal` cannot be found, or `npx @axonflux/synten` reports a missing `@axonflux/synten-<platform>` optional package.
 
 - **npm install issue:** Confirm you did not pass `--omit=optional` or `--no-optional`. If a cross-OS `package-lock.json` omitted your platform package, run `rm -rf node_modules package-lock.json && npm install`.
 - **Alpine / musl Linux:** Prebuilt Linux packages target `glibc >= 2.35` (`libc: ["glibc"]`). On Alpine/musl containers, build from source with Cargo or run on a Debian/Ubuntu/Rocky base image.
